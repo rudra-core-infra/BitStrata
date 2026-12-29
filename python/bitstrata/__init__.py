@@ -219,6 +219,8 @@ class Index:
     ) -> Tuple[np.ndarray, np.ndarray]:
         xq_c = self._validate_matrix(xq, "xq")
         nq = int(xq_c.shape[0])
+        if nq <= 0:
+            raise ValueError(f"xq must have at least 1 query row, got {nq}")
         k_i = int(k)
         ef_i = int(ef)
         rk_i = int(rerank_k)
@@ -231,6 +233,10 @@ class Index:
             raise ValueError(f"rerank_k must be >= 0, got {rk_i}")
         if t_i < 0:
             raise ValueError(f"threads must be >= 0, got {t_i}")
+        if rerank_mode not in ("auto", "fp32", "nested8", "none"):
+            raise ValueError(
+                f"rerank_mode must be one of 'auto', 'fp32', 'nested8', 'none', got {rerank_mode!r}"
+            )
         out_ids = np.empty((nq, k_i), dtype=np.uint32)
         out_dists = np.empty((nq, k_i), dtype=np.float32)
         ptr = self._ptr()
