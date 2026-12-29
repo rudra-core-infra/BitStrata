@@ -1,0 +1,11 @@
+LICENSE
+README.md
+pyproject.toml
+python/bitstrata/__init__.py
+python/bitstrata/libbitstrata.so
+python/bitstrata.egg-info/PKG-INFO
+python/bitstrata.egg-info/SOURCES.txt
+python/bitstrata.egg-info/dependency_links.txt
+python/bitstrata.egg-info/requires.txt
+python/bitstrata.egg-info/top_level.txt
+tests/test_python_api.py

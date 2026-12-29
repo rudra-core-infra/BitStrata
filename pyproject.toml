@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bitstrata"
+version = "1.1.0"
+description = "Zero-dependency Split-Bit Progressive Extended-RaBitQ & PiPNN vector search engine"
+readme = "README.md"
+license = "AGPL-3.0-only"
+requires-python = ">=3.9"
+dependencies = [
+    "numpy>=1.21",
+]
+authors = [
+    { name = "rudra-core-infra" },
+]
+keywords = ["ann", "anns", "vector-search", "rabitq", "simd", "pipnn"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: C++",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[tool.setuptools]
+package-dir = { "" = "python" }
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["python"]
+
+[tool.setuptools.package-data]
+bitstrata = ["*.so", "*.dylib", "*.dll"]

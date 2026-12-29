@@ -1,0 +1,39 @@
+name: BitStrata CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install NumPy
+        run: pip install --upgrade pip numpy
+
+      - name: Portable AVX2+FMA+POPCNT (19/19)
+        run: |
+          make clean && make portable && make test
+
+      - name: Pure Scalar Fallback (19/19)
+        run: |
+          make clean && make scalar && make test
+
+      - name: ASan + UBSan (19/19, 0 errors, 0 leaks)
+        run: |
+          make clean && make asan
+
+      - name: Universal Runtime-Dispatch Shared Library + Python API
+        run: |
+          make clean && make shared-portable
+          python3 tests/test_python_api.py

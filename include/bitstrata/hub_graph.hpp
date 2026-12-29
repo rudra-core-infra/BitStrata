@@ -33,7 +33,76 @@
 
 namespace bitstrata {
 
+#if defined(BITSTRATA_USE_RUNTIME_DISPATCH)
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wuninitialized"
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+#endif
+__attribute__((target("avx512f")))
+inline float l2_sq_f32_avx512f(const float* a, const float* b, size_t dim) noexcept {
+    size_t i = 0;
+    __m512 acc0 = _mm512_setzero_ps();
+    __m512 acc1 = _mm512_setzero_ps();
+    for (; i + 32 <= dim; i += 32) {
+        const __m512 d0 = _mm512_sub_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i));
+        const __m512 d1 = _mm512_sub_ps(_mm512_loadu_ps(a + i + 16), _mm512_loadu_ps(b + i + 16));
+        acc0 = _mm512_fmadd_ps(d0, d0, acc0);
+        acc1 = _mm512_fmadd_ps(d1, d1, acc1);
+    }
+    float sum = _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+    for (; i < dim; ++i) {
+        const float d = a[i] - b[i];
+        sum += d * d;
+    }
+    return sum;
+}
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+
+__attribute__((target("avx2,fma")))
+inline float l2_sq_f32_avx2(const float* a, const float* b, size_t dim) noexcept {
+    size_t i = 0;
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    for (; i + 16 <= dim; i += 16) {
+        const __m256 d0 = _mm256_sub_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i));
+        const __m256 d1 = _mm256_sub_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8));
+        acc0 = _mm256_fmadd_ps(d0, d0, acc0);
+        acc1 = _mm256_fmadd_ps(d1, d1, acc1);
+    }
+    const __m256 s256 = _mm256_add_ps(acc0, acc1);
+    const __m128 s128 = _mm_add_ps(_mm256_castps256_ps128(s256),
+                                   _mm256_extractf128_ps(s256, 1));
+    const __m128 shuf = _mm_movehdup_ps(s128);
+    const __m128 sums = _mm_add_ps(s128, shuf);
+    const __m128 shuf2 = _mm_movehl_ps(sums, sums);
+    float sum = _mm_cvtss_f32(_mm_add_ss(sums, shuf2));
+    for (; i < dim; ++i) {
+        const float d = a[i] - b[i];
+        sum += d * d;
+    }
+    return sum;
+}
+#endif
+
 inline float l2_sq_f32_simd(const float* a, const float* b, size_t dim) noexcept {
+#if defined(BITSTRATA_USE_RUNTIME_DISPATCH)
+    const RuntimeSimdLevel lvl = detect_runtime_simd();
+    if (lvl >= RuntimeSimdLevel::Avx512Vpopcnt) {
+        return l2_sq_f32_avx512f(a, b, dim);
+    }
+    if (lvl == RuntimeSimdLevel::Avx2Fma) {
+        return l2_sq_f32_avx2(a, b, dim);
+    }
+    float sum = 0.0f;
+    for (size_t i = 0; i < dim; ++i) {
+        const float d = a[i] - b[i];
+        sum += d * d;
+    }
+    return sum;
+#else
     size_t i = 0;
 #if defined(__AVX512F__)
     __m512 acc0 = _mm512_setzero_ps();
@@ -69,6 +138,7 @@ inline float l2_sq_f32_simd(const float* a, const float* b, size_t dim) noexcept
         sum += d * d;
     }
     return sum;
+#endif
 }
 
 enum class BuilderKind : uint8_t {
@@ -1140,6 +1210,51 @@ public:
         return st;
     }
 
+    // Zero-copy raw pointer batch search for C-ABI & Python ctypes bindings.
+    void search_batch_raw(const float* queries_f32, size_t q_count,
+                          const GraphSearchConfig& cfg,
+                          Candidate* out_results,
+                          const float* optional_raw_fp32 = nullptr) const {
+        if (q_count == 0 || queries_f32 == nullptr || out_results == nullptr) {
+            return;
+        }
+        const uint32_t k = cfg.k;
+        const uint32_t n_threads = std::max<uint32_t>(
+            1U, std::min<uint32_t>(cfg.threads, static_cast<uint32_t>(q_count)));
+        const size_t chunk_size = (q_count <= 2000) ? 8U : 32U;
+        std::atomic<size_t> next_idx{0};
+
+        if (n_threads == 1) {
+            GraphQueryWorkspace ws;
+            ws.init(num_vectors_, codec_.d_pad(), codec_.num_words(), codec_.num_groups4(), cfg.b_q);
+            for (size_t qi = 0; qi < q_count; ++qi) {
+                (void)search_graph_one(
+                    queries_f32 + qi * dim_, static_cast<uint64_t>(qi),
+                    cfg, ws, out_results + qi * k, optional_raw_fp32);
+            }
+        } else {
+            std::vector<std::thread> pool;
+            pool.reserve(n_threads);
+            for (uint32_t tid = 0; tid < n_threads; ++tid) {
+                pool.emplace_back([&]() {
+                    GraphQueryWorkspace ws;
+                    ws.init(num_vectors_, codec_.d_pad(), codec_.num_words(), codec_.num_groups4(), cfg.b_q);
+                    while (true) {
+                        const size_t start = next_idx.fetch_add(chunk_size, std::memory_order_relaxed);
+                        if (start >= q_count) break;
+                        const size_t end = std::min(q_count, start + chunk_size);
+                        for (size_t qi = start; qi < end; ++qi) {
+                            (void)search_graph_one(
+                                queries_f32 + qi * dim_, static_cast<uint64_t>(qi),
+                                cfg, ws, out_results + qi * k, optional_raw_fp32);
+                        }
+                    }
+                });
+            }
+            for (auto& th : pool) th.join();
+        }
+    }
+
     // Dynamic atomic chunk stealing + alignas(64) workspaces/stats + 32-query unmeasured warmup.
     GraphSearchMetrics search_batch(const VectorSetF32& queries,
                                     const GraphSearchConfig& cfg,
@@ -1310,6 +1425,7 @@ public:
     uint32_t degree() const noexcept { return effective_R_; }
     size_t num_hubs() const noexcept { return num_hubs_; }
     size_t num_vectors() const noexcept { return num_vectors_; }
+    size_t dim() const noexcept { return dim_; }
     size_t d_prefix() const noexcept { return d_prefix_; }
     uint32_t loaded_format_version() const noexcept { return loaded_format_version_; }
     bool hub_uses_turboslice() const noexcept { return hub_uses_turboslice_; }
@@ -1467,132 +1583,192 @@ private:
             current_level = std::move(next_level);
         }
 
-        // Phase 2: Cache-Resident Leaf All-Pairs (symmetric j > i cuts distances in half!)
-        // Zero global mutexes; each leaf writes strictly to leaf_edges[leaf_idx].
+        // Phase 2 (v4.1): Bounded-Memory Streaming Leaf All-Pairs + Deterministic Reservoir Merge.
+        // Instead of materializing all leaf edges simultaneously (8.7–10.4 GiB peak on 1M datasets),
+        // process leaves in deterministic batches of 256 into a fixed-capacity per-vertex reservoir
+        // (cap = max(96, 2 * R), 8 B/entry => ~732 MiB contiguous for N=1M). 100% bit-exact 1T == 8T!
         struct LeafEdge {
             uint32_t src = 0;
             uint32_t dst = 0;
             float dist = 0.0f;
         };
+        static_assert(sizeof(Candidate) == 8, "Candidate must be 8 bytes for bounded PiPNN reservoir");
 
         const size_t num_leaves = leaves.size();
-        std::vector<std::vector<LeafEdge>> leaf_edges(num_leaves);
-        std::atomic<size_t> next_leaf{0};
+        const size_t cand_cap = std::max<size_t>(96U, static_cast<size_t>(R) * 2U);
+        constexpr size_t kLeafBatchSize = 256U;
 
-        auto leaf_worker = [&](uint32_t) {
-            AlignedBuffer<int8_t> g_buf(kCMax * d_pad);
-            std::vector<int32_t> sum_g(kCMax, 0);
-            std::vector<float> f_add_l(kCMax, 0.0f);
-            std::vector<float> scale_l(kCMax, 0.0f);
-            std::vector<std::vector<std::pair<float, uint32_t>>> topk_l(kCMax);
+        AlignedBuffer<Candidate> cand_pool(num_vectors_ * cand_cap);
+        std::vector<uint32_t> cand_len(num_vectors_, 0U);
 
-            while (true) {
-                const size_t lidx = next_leaf.fetch_add(1, std::memory_order_relaxed);
-                if (lidx >= num_leaves) break;
-                const auto& pts = leaves[lidx];
-                const size_t m = pts.size();
-                if (m <= 1) continue;
+        std::vector<std::vector<LeafEdge>> batch_edges(std::min<size_t>(kLeafBatchSize, num_leaves));
 
-                for (size_t i = 0; i < m; ++i) {
-                    const uint32_t vid = pts[i];
-                    sum_g[i] = unpack_u4_nibbles_to_centered_i8(
-                        codec_.vec_nibbles(vid), d_pad, g_buf.data() + i * d_pad);
-                    f_add_l[i] = codec_.f_add(vid);
-                    scale_l[i] = -0.5f * codec_.f_rescale_ex(vid);
-                    topk_l[i].clear();
-                    topk_l[i].reserve(std::min<size_t>(kLeafK + 1, m));
-                }
-
-                auto push_top = [&](std::vector<std::pair<float, uint32_t>>& list,
-                                    float d, uint32_t id) noexcept {
-                    if (list.size() < kLeafK) {
-                        list.emplace_back(d, id);
-                        size_t pos = list.size() - 1;
-                        while (pos > 0 && (d < list[pos - 1].first ||
-                                           (d == list[pos - 1].first && id < list[pos - 1].second))) {
-                            list[pos] = list[pos - 1];
-                            --pos;
-                        }
-                        list[pos] = {d, id};
-                    } else if (d < list.back().first ||
-                               (d == list.back().first && id < list.back().second)) {
-                        size_t pos = list.size() - 1;
-                        while (pos > 0 && (d < list[pos - 1].first ||
-                                           (d == list[pos - 1].first && id < list[pos - 1].second))) {
-                            list[pos] = list[pos - 1];
-                            --pos;
-                        }
-                        list[pos] = {d, id};
-                    }
-                };
-
-                for (size_t i = 0; i < m; ++i) {
-                    const int8_t* gi = g_buf.data() + i * d_pad;
-                    const int32_t sg_i = sum_g[i];
-                    const float fa_i = f_add_l[i];
-                    const float sc_i = scale_l[i];
-                    const uint32_t id_i = pts[i];
-                    for (size_t j = i + 1; j < m; ++j) {
-                        const uint32_t id_j = pts[j];
-                        if (id_i == id_j) continue;
-                        const float d = codec_.dist_u4_nibbles_from_centered_i8(
-                            id_j, gi, sg_i, fa_i, sc_i);
-                        push_top(topk_l[i], d, id_j);
-                        push_top(topk_l[j], d, id_i);
-                    }
-                }
-
-                auto& out = leaf_edges[lidx];
-                size_t total_e = 0;
-                for (size_t i = 0; i < m; ++i) total_e += topk_l[i].size();
-                out.reserve(total_e);
-                for (size_t i = 0; i < m; ++i) {
-                    const uint32_t src = pts[i];
-                    for (const auto& pr : topk_l[i]) {
-                        out.push_back(LeafEdge{src, pr.second, pr.first});
-                    }
-                }
+        for (size_t b_start = 0; b_start < num_leaves; b_start += kLeafBatchSize) {
+            const size_t b_end = std::min(num_leaves, b_start + kLeafBatchSize);
+            const size_t b_len = b_end - b_start;
+            for (size_t bi = 0; bi < b_len; ++bi) {
+                batch_edges[bi].clear();
             }
-        };
-        run_parallel(n_threads, (num_leaves >= 2), leaf_worker);
 
-        // Deterministic merge into per-vertex candidate lists (in exact leaf order).
-        std::vector<std::vector<std::pair<float, uint32_t>>> cand_lists(num_vectors_);
-        for (size_t lidx = 0; lidx < num_leaves; ++lidx) {
-            for (const auto& e : leaf_edges[lidx]) {
-                cand_lists[e.src].emplace_back(e.dist, e.dst);
+            std::atomic<size_t> next_in_batch{0};
+            auto leaf_worker = [&](uint32_t) {
+                AlignedBuffer<int8_t> g_buf(kCMax * d_pad);
+                std::vector<int32_t> sum_g(kCMax, 0);
+                std::vector<float> f_add_l(kCMax, 0.0f);
+                std::vector<float> scale_l(kCMax, 0.0f);
+                std::vector<std::vector<std::pair<float, uint32_t>>> topk_l(kCMax);
+
+                while (true) {
+                    const size_t bi = next_in_batch.fetch_add(1, std::memory_order_relaxed);
+                    if (bi >= b_len) break;
+                    const auto& pts = leaves[b_start + bi];
+                    const size_t m = pts.size();
+                    if (m <= 1) continue;
+
+                    for (size_t i = 0; i < m; ++i) {
+                        const uint32_t vid = pts[i];
+                        sum_g[i] = unpack_u4_nibbles_to_centered_i8(
+                            codec_.vec_nibbles(vid), d_pad, g_buf.data() + i * d_pad);
+                        f_add_l[i] = codec_.f_add(vid);
+                        scale_l[i] = -0.5f * codec_.f_rescale_ex(vid);
+                        topk_l[i].clear();
+                        topk_l[i].reserve(std::min<size_t>(kLeafK + 1, m));
+                    }
+
+                    auto push_top = [&](std::vector<std::pair<float, uint32_t>>& list,
+                                        float d, uint32_t id) noexcept {
+                        if (list.size() < kLeafK) {
+                            list.emplace_back(d, id);
+                            size_t pos = list.size() - 1;
+                            while (pos > 0 && (d < list[pos - 1].first ||
+                                               (d == list[pos - 1].first && id < list[pos - 1].second))) {
+                                list[pos] = list[pos - 1];
+                                --pos;
+                            }
+                            list[pos] = {d, id};
+                        } else if (d < list.back().first ||
+                                   (d == list.back().first && id < list.back().second)) {
+                            size_t pos = list.size() - 1;
+                            while (pos > 0 && (d < list[pos - 1].first ||
+                                               (d == list[pos - 1].first && id < list[pos - 1].second))) {
+                                list[pos] = list[pos - 1];
+                                --pos;
+                            }
+                            list[pos] = {d, id};
+                        }
+                    };
+
+                    for (size_t i = 0; i < m; ++i) {
+                        const int8_t* gi = g_buf.data() + i * d_pad;
+                        const int32_t sg_i = sum_g[i];
+                        const float fa_i = f_add_l[i];
+                        const float sc_i = scale_l[i];
+                        const uint32_t id_i = pts[i];
+                        for (size_t j = i + 1; j < m; ++j) {
+                            const uint32_t id_j = pts[j];
+                            if (id_i == id_j) continue;
+                            const float d = codec_.dist_u4_nibbles_from_centered_i8(
+                                id_j, gi, sg_i, fa_i, sc_i);
+                            push_top(topk_l[i], d, id_j);
+                            push_top(topk_l[j], d, id_i);
+                        }
+                    }
+
+                    auto& out = batch_edges[bi];
+                    size_t total_e = 0;
+                    for (size_t i = 0; i < m; ++i) total_e += topk_l[i].size();
+                    out.reserve(total_e);
+                    for (size_t i = 0; i < m; ++i) {
+                        const uint32_t src = pts[i];
+                        for (const auto& pr : topk_l[i]) {
+                            out.push_back(LeafEdge{src, pr.second, pr.first});
+                        }
+                    }
+                }
+            };
+            run_parallel(n_threads, (b_len >= 2), leaf_worker);
+
+            // Deterministic merge of this batch strictly in leaf order into bounded reservoirs.
+            for (size_t bi = 0; bi < b_len; ++bi) {
+                for (const auto& e : batch_edges[bi]) {
+                    if (e.dst == e.src) continue;
+                    Candidate* slot = cand_pool.data() + static_cast<size_t>(e.src) * cand_cap;
+                    uint32_t len = cand_len[e.src];
+                    if (len == static_cast<uint32_t>(cand_cap) &&
+                        !candidate_better(e.dist, e.dst, slot[len - 1U])) {
+                        continue;
+                    }
+                    // Deduplicate existing neighbor ID; update only if strictly closer.
+                    size_t dup_idx = static_cast<size_t>(len);
+                    for (size_t p = 0; p < len; ++p) {
+                        if (slot[p].id == e.dst) {
+                            dup_idx = p;
+                            break;
+                        }
+                    }
+                    if (dup_idx < static_cast<size_t>(len)) {
+                        if (e.dist < slot[dup_idx].dist) {
+                            size_t pos = dup_idx;
+                            while (pos > 0 && candidate_better(e.dist, e.dst, slot[pos - 1])) {
+                                slot[pos] = slot[pos - 1];
+                                --pos;
+                            }
+                            slot[pos].dist = e.dist;
+                            slot[pos].id = e.dst;
+                        }
+                        continue;
+                    }
+                    // Binary-search sorted insertion position.
+                    size_t lo = 0;
+                    size_t hi = static_cast<size_t>(len);
+                    while (lo < hi) {
+                        const size_t mid = lo + ((hi - lo) >> 1);
+                        if (candidate_better(e.dist, e.dst, slot[mid])) {
+                            hi = mid;
+                        } else {
+                            lo = mid + 1;
+                        }
+                    }
+                    if (len < static_cast<uint32_t>(cand_cap)) {
+                        if (lo < static_cast<size_t>(len)) {
+                            std::memmove(&slot[lo + 1], &slot[lo],
+                                         (static_cast<size_t>(len) - lo) * sizeof(Candidate));
+                        }
+                        slot[lo].dist = e.dist;
+                        slot[lo].id = e.dst;
+                        cand_len[e.src] = len + 1U;
+                    } else {
+                        const size_t last = cand_cap - 1U;
+                        if (lo < last) {
+                            std::memmove(&slot[lo + 1], &slot[lo], (last - lo) * sizeof(Candidate));
+                        }
+                        slot[lo].dist = e.dist;
+                        slot[lo].id = e.dst;
+                    }
+                }
+                batch_edges[bi].clear();
             }
-            std::vector<LeafEdge>().swap(leaf_edges[lidx]);
         }
+        std::vector<std::vector<LeafEdge>>().swap(batch_edges);
+        std::vector<std::vector<uint32_t>>().swap(leaves);
 
-        // Parallel RobustPrune per vertex (100% deterministic because each vertex sorts/dedups by (dist, id)).
+        // Parallel RobustPrune per vertex (100% deterministic over sorted deduplicated reservoirs).
         std::vector<std::vector<uint32_t>> adj(num_vectors_);
         auto prune_worker = [&](uint32_t tid) {
             AlignedBuffer<int8_t> prune_g(static_cast<size_t>(R) * d_pad);
             std::vector<int32_t> prune_sum_g(R, 0);
             std::vector<float> prune_f_add(R, 0.0f);
             std::vector<float> prune_scale(R, 0.0f);
+            std::vector<std::pair<float, uint32_t>> uniq;
+            uniq.reserve(cand_cap);
 
             for (size_t u = tid; u < num_vectors_; u += n_threads) {
-                auto& cl = cand_lists[u];
-                if (cl.empty()) continue;
-                std::sort(cl.begin(), cl.end(), [](const auto& a, const auto& b) {
-                    if (a.first != b.first) return a.first < b.first;
-                    return a.second < b.second;
-                });
-                // Deduplicate keeping smallest dist per neighbor ID.
-                std::vector<std::pair<float, uint32_t>> uniq;
-                uniq.reserve(cl.size());
-                for (const auto& p : cl) {
-                    if (p.second == u) continue;
-                    bool found = false;
-                    for (const auto& ex : uniq) {
-                        if (ex.second == p.second) {
-                            found = true;
-                            break;
-                        }
-                    }
-                    if (!found) uniq.push_back(p);
+                const uint32_t len = cand_len[u];
+                if (len == 0U) continue;
+                const Candidate* slot = cand_pool.data() + u * cand_cap;
+                uniq.clear();
+                for (uint32_t p = 0; p < len; ++p) {
+                    uniq.emplace_back(slot[p].dist, slot[p].id);
                 }
                 adj[u] = robust_prune_nibbles(
                     uniq, alpha, R, d_pad,
@@ -1600,7 +1776,9 @@ private:
             }
         };
         run_parallel(n_threads, (num_vectors_ >= 64), prune_worker);
-        std::vector<std::vector<std::pair<float, uint32_t>>>().swap(cand_lists);
+        // Release bounded reservoir immediately before reverse-edge symmetrization.
+        cand_pool.reset();
+        std::vector<uint32_t>().swap(cand_len);
 
         // Deterministic reverse-edge addition & parallel prune.
         std::vector<std::vector<uint32_t>> rev_in(num_vectors_);

@@ -1,9 +1,12 @@
 # Changelog
 
+## v1.1.0 (Engine v4.1) — 2026-12-29
+- **Bounded-Memory Streaming `PiPNN` Construction:** Deterministic 256-leaf batches merged into fixed `max(96, 2R)` per-vertex reservoirs.
+  - `SIFT1M` (8T): Build time dropped `44.30s -> 27.22s` (`2.54x` faster than HNSWlib, `3.61x` vs FAISS), peak `VmHWM` dropped `8,686 MiB -> 1,615 MiB` (`5.38x` reduction), and `ef=128` QPS jumped to `48,284.9 @ 0.9759`.
+  - `GIST1M` (8T, `R=48`): Build time dropped `118.26s -> 85.35s` (`3.87x` faster than HNSWlib, `5.37x` vs FAISS), peak `VmHWM` dropped `10,407 MiB -> 5,834 MiB` (`-4.57 GiB`), holding `0.9254` R@10.
+- **Portable Runtime-Dispatched C-ABI (`libbitstrata.so`, 221 KiB):** Single binary built without `-march=native` (`-DBITSTRATA_RUNTIME_DISPATCH`) exposes 9 `bs_*` symbols and automatically selects `avx512_vnni`, `avx512_vpopcnt`, `avx2_fma`, or `scalar` at runtime.
+- **Zero-Binding Python Package (`bitstrata`):** `ctypes` + NumPy API (`fit`, `search`, `drop_raw`, `save`, `load`, `active_simd`) + `tests/test_python_api.py` + `pyproject.toml`.
+- **GitHub Actions CI & Test 19:** Added `.github/workflows/ci.yml` and 19th verification suite covering streaming `PiPNN` determinism and C-ABI round-trips (`19/19` PASS across Native, Portable AVX2, Scalar, Runtime Dispatch, and ASan+UBSan).
+
 ## v1.0.0 (Engine v4.0) — 2026-12-29
-- **Initial public release** of BitStrata — zero-dependency pure C++20 ANNS engine.
-- **`PiPNN` Partition-Local Graph Builder (`AVX-512 VNNI`):** Deterministic overlapping ball-carving + cache-resident leaf all-pairs GEMM (`_mm512_dpbusd_epi32` / widened `_mm256_maddubs_epi16`) + DiskANN `RobustPrune`. Cuts 8T build time to `44.3s` on SIFT1M and `118.3s` on GIST1M.
-- **`TurboSlice` Prefix-4-Bit High-D Prefilter (`D_pad >= 512`):** Tuning-free JL lower-bound filtering on the leading 256 rotated dimensions (2 cache lines) before fetching suffix nibbles.
-- **`Nested 4+4` (8-Bit Residual) Zero-FP32 Reranking:** Separate cold 4-bit residual plane (`u4_residual`) enabling `--drop-raw` high-recall reranking in `444 MiB` (SIFT1M) and `1,334 MiB` (GIST1M — `5.74x` less RAM than FAISS/HNSWlib).
-- **L1D Visited Hash Set & `alignas(64)` Zero-False-Sharing Workspaces:** `32 KiB` L1D-resident visited set with overflow fallback + dynamic chunk work-stealing.
-- **Forensic SIMD Safety:** Zero `int16_t` saturation up to `D_pad=1536`, `BSTRv400` binary save/load (backward compatible with `BSTRv310`), and `18/18` verification suites passing across Native, Portable AVX2+FMA, Scalar, and ASan+UBSan.
+- Initial public release of BitStrata — zero-dependency pure C++20 ANNS engine with `PiPNN` VNNI, `TurboSlice`, `Nested 4+4`, `32 KiB` L1D visited set, and `BSTRv400` / `BSTRv310` compatibility.

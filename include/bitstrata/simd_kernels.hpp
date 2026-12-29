@@ -6,11 +6,75 @@
 #include <cstdint>
 #include <cstring>
 
-#if defined(__AVX512F__) || defined(__AVX512BW__) || defined(__AVX512VL__) || defined(__AVX512VPOPCNTDQ__) || defined(__AVX512VNNI__) || defined(__AVX2__)
+#if defined(BITSTRATA_RUNTIME_DISPATCH) && !defined(BITSTRATA_FORCE_SCALAR) && \
+    (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+#define BITSTRATA_USE_RUNTIME_DISPATCH 1
+#endif
+
+#if defined(BITSTRATA_USE_RUNTIME_DISPATCH) || \
+    defined(__AVX512F__) || defined(__AVX512BW__) || defined(__AVX512VL__) || \
+    defined(__AVX512VPOPCNTDQ__) || defined(__AVX512VNNI__) || defined(__AVX2__)
 #include <immintrin.h>
 #endif
 
 namespace bitstrata {
+
+enum class RuntimeSimdLevel : uint8_t {
+    Scalar = 0,
+    Avx2Fma = 1,
+    Avx512Vpopcnt = 2,
+    Avx512Vnni = 3,
+};
+
+inline RuntimeSimdLevel detect_runtime_simd() noexcept {
+#if defined(BITSTRATA_FORCE_SCALAR)
+    return RuntimeSimdLevel::Scalar;
+#elif defined(BITSTRATA_USE_RUNTIME_DISPATCH)
+    static const RuntimeSimdLevel kLevel = []() noexcept -> RuntimeSimdLevel {
+#if defined(__GNUC__) && !defined(__clang__)
+        __builtin_cpu_init();
+#endif
+        const bool has_f = (__builtin_cpu_supports("avx512f") != 0);
+        const bool has_bw = (__builtin_cpu_supports("avx512bw") != 0);
+        const bool has_vl = (__builtin_cpu_supports("avx512vl") != 0);
+        const bool has_vpop = (__builtin_cpu_supports("avx512vpopcntdq") != 0);
+        const bool has_vnni = (__builtin_cpu_supports("avx512vnni") != 0);
+        if (has_f && has_bw && has_vl && has_vpop && has_vnni) {
+            return RuntimeSimdLevel::Avx512Vnni;
+        }
+        if (has_f && has_bw && has_vl && has_vpop) {
+            return RuntimeSimdLevel::Avx512Vpopcnt;
+        }
+        if ((__builtin_cpu_supports("avx2") != 0) &&
+            (__builtin_cpu_supports("fma") != 0) &&
+            (__builtin_cpu_supports("popcnt") != 0)) {
+            return RuntimeSimdLevel::Avx2Fma;
+        }
+        return RuntimeSimdLevel::Scalar;
+    }();
+    return kLevel;
+#elif defined(__AVX512VNNI__) && defined(__AVX512VPOPCNTDQ__) && \
+    defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+    return RuntimeSimdLevel::Avx512Vnni;
+#elif defined(__AVX512VPOPCNTDQ__) && defined(__AVX512F__) && \
+    defined(__AVX512BW__) && defined(__AVX512VL__)
+    return RuntimeSimdLevel::Avx512Vpopcnt;
+#elif defined(__AVX2__)
+    return RuntimeSimdLevel::Avx2Fma;
+#else
+    return RuntimeSimdLevel::Scalar;
+#endif
+}
+
+inline const char* active_simd_name() noexcept {
+    switch (detect_runtime_simd()) {
+        case RuntimeSimdLevel::Avx512Vnni: return "avx512_vnni";
+        case RuntimeSimdLevel::Avx512Vpopcnt: return "avx512_vpopcnt";
+        case RuntimeSimdLevel::Avx2Fma: return "avx2_fma";
+        case RuntimeSimdLevel::Scalar: return "scalar";
+    }
+    return "scalar";
+}
 
 enum class KernelKind : uint8_t {
     Scalar = 0,
@@ -105,9 +169,128 @@ inline void scan_block32_scalar(const uint64_t* code_words, size_t num_words,
 
 // Kernel 2: Bit-plane VPOPCNT (AVX-512VPOPCNTDQ native / 4x-unrolled 64-bit POPCNT fallback).
 // Exact algebraic identity: S_int(j) = sum_{b=0..B_q-1} (popcnt(code_words[j] & q_plane[b]) << b).
+#if defined(BITSTRATA_USE_RUNTIME_DISPATCH)
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wuninitialized"
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+#endif
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512vpopcntdq")))
+inline void scan_block32_vpopcnt_avx512(const uint64_t* code_words, size_t num_words,
+                                        const uint64_t* q_planes, uint32_t b_q,
+                                        int32_t out_s_int[32]) noexcept {
+    for (size_t j = 0; j < 32; j += 4) {
+        const uint64_t* v0 = code_words + (j + 0) * num_words;
+        const uint64_t* v1 = code_words + (j + 1) * num_words;
+        const uint64_t* v2 = code_words + (j + 2) * num_words;
+        const uint64_t* v3 = code_words + (j + 3) * num_words;
+        int32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+        for (uint32_t b = 0; b < b_q; ++b) {
+            const uint64_t* qp = q_planes + static_cast<size_t>(b) * num_words;
+            __m512i acc0 = _mm512_setzero_si512();
+            __m512i acc1 = _mm512_setzero_si512();
+            __m512i acc2 = _mm512_setzero_si512();
+            __m512i acc3 = _mm512_setzero_si512();
+            size_t w = 0;
+            for (; w + 8 <= num_words; w += 8) {
+                const __m512i qv = _mm512_loadu_si512(qp + w);
+                acc0 = _mm512_add_epi64(acc0, _mm512_popcnt_epi64(_mm512_and_si512(_mm512_loadu_si512(v0 + w), qv)));
+                acc1 = _mm512_add_epi64(acc1, _mm512_popcnt_epi64(_mm512_and_si512(_mm512_loadu_si512(v1 + w), qv)));
+                acc2 = _mm512_add_epi64(acc2, _mm512_popcnt_epi64(_mm512_and_si512(_mm512_loadu_si512(v2 + w), qv)));
+                acc3 = _mm512_add_epi64(acc3, _mm512_popcnt_epi64(_mm512_and_si512(_mm512_loadu_si512(v3 + w), qv)));
+            }
+            uint64_t c0 = static_cast<uint64_t>(_mm512_reduce_add_epi64(acc0));
+            uint64_t c1 = static_cast<uint64_t>(_mm512_reduce_add_epi64(acc1));
+            uint64_t c2 = static_cast<uint64_t>(_mm512_reduce_add_epi64(acc2));
+            uint64_t c3 = static_cast<uint64_t>(_mm512_reduce_add_epi64(acc3));
+            for (; w < num_words; ++w) {
+                const uint64_t qw = qp[w];
+                c0 += static_cast<uint64_t>(__builtin_popcountll(v0[w] & qw));
+                c1 += static_cast<uint64_t>(__builtin_popcountll(v1[w] & qw));
+                c2 += static_cast<uint64_t>(__builtin_popcountll(v2[w] & qw));
+                c3 += static_cast<uint64_t>(__builtin_popcountll(v3[w] & qw));
+            }
+            s0 += static_cast<int32_t>(c0 << b);
+            s1 += static_cast<int32_t>(c1 << b);
+            s2 += static_cast<int32_t>(c2 << b);
+            s3 += static_cast<int32_t>(c3 << b);
+        }
+        out_s_int[j + 0] = s0;
+        out_s_int[j + 1] = s1;
+        out_s_int[j + 2] = s2;
+        out_s_int[j + 3] = s3;
+    }
+}
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+
+__attribute__((target("popcnt")))
+inline void scan_block32_vpopcnt_popcnt(const uint64_t* code_words, size_t num_words,
+                                        const uint64_t* q_planes, uint32_t b_q,
+                                        int32_t out_s_int[32]) noexcept {
+    for (size_t j = 0; j < 32; j += 4) {
+        const uint64_t* v0 = code_words + (j + 0) * num_words;
+        const uint64_t* v1 = code_words + (j + 1) * num_words;
+        const uint64_t* v2 = code_words + (j + 2) * num_words;
+        const uint64_t* v3 = code_words + (j + 3) * num_words;
+        int32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+        for (uint32_t b = 0; b < b_q; ++b) {
+            const uint64_t* qp = q_planes + static_cast<size_t>(b) * num_words;
+            uint64_t c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+            size_t w = 0;
+            for (; w + 4 <= num_words; w += 4) {
+                const uint64_t qw0 = qp[w + 0], qw1 = qp[w + 1], qw2 = qp[w + 2], qw3 = qp[w + 3];
+                c0 += static_cast<uint64_t>(__builtin_popcountll(v0[w + 0] & qw0)) +
+                      static_cast<uint64_t>(__builtin_popcountll(v0[w + 1] & qw1)) +
+                      static_cast<uint64_t>(__builtin_popcountll(v0[w + 2] & qw2)) +
+                      static_cast<uint64_t>(__builtin_popcountll(v0[w + 3] & qw3));
+                c1 += static_cast<uint64_t>(__builtin_popcountll(v1[w + 0] & qw0)) +
+                      static_cast<uint64_t>(__builtin_popcountll(v1[w + 1] & qw1)) +
+                      static_cast<uint64_t>(__builtin_popcountll(v1[w + 2] & qw2)) +
+                      static_cast<uint64_t>(__builtin_popcountll(v1[w + 3] & qw3));
+                c2 += static_cast<uint64_t>(__builtin_popcountll(v2[w + 0] & qw0)) +
+                      static_cast<uint64_t>(__builtin_popcountll(v2[w + 1] & qw1)) +
+                      static_cast<uint64_t>(__builtin_popcountll(v2[w + 2] & qw2)) +
+                      static_cast<uint64_t>(__builtin_popcountll(v2[w + 3] & qw3));
+                c3 += static_cast<uint64_t>(__builtin_popcountll(v3[w + 0] & qw0)) +
+                      static_cast<uint64_t>(__builtin_popcountll(v3[w + 1] & qw1)) +
+                      static_cast<uint64_t>(__builtin_popcountll(v3[w + 2] & qw2)) +
+                      static_cast<uint64_t>(__builtin_popcountll(v3[w + 3] & qw3));
+            }
+            for (; w < num_words; ++w) {
+                const uint64_t qw = qp[w];
+                c0 += static_cast<uint64_t>(__builtin_popcountll(v0[w] & qw));
+                c1 += static_cast<uint64_t>(__builtin_popcountll(v1[w] & qw));
+                c2 += static_cast<uint64_t>(__builtin_popcountll(v2[w] & qw));
+                c3 += static_cast<uint64_t>(__builtin_popcountll(v3[w] & qw));
+            }
+            s0 += static_cast<int32_t>(c0 << b);
+            s1 += static_cast<int32_t>(c1 << b);
+            s2 += static_cast<int32_t>(c2 << b);
+            s3 += static_cast<int32_t>(c3 << b);
+        }
+        out_s_int[j + 0] = s0;
+        out_s_int[j + 1] = s1;
+        out_s_int[j + 2] = s2;
+        out_s_int[j + 3] = s3;
+    }
+}
+#endif
+
 inline void scan_block32_avx512_vpopcnt(const uint64_t* code_words, size_t num_words,
                                         const uint64_t* q_planes, uint32_t b_q,
                                         int32_t out_s_int[32]) noexcept {
+#if defined(BITSTRATA_USE_RUNTIME_DISPATCH)
+    if (detect_runtime_simd() >= RuntimeSimdLevel::Avx512Vpopcnt) {
+        scan_block32_vpopcnt_avx512(code_words, num_words, q_planes, b_q, out_s_int);
+        return;
+    }
+    if (detect_runtime_simd() >= RuntimeSimdLevel::Avx2Fma) {
+        scan_block32_vpopcnt_popcnt(code_words, num_words, q_planes, b_q, out_s_int);
+        return;
+    }
+#endif
 #if defined(__AVX512VPOPCNTDQ__) && defined(__AVX512F__)
     for (size_t j = 0; j < 32; j += 4) {
         const uint64_t* v0 = code_words + (j + 0) * num_words;
@@ -232,8 +415,53 @@ inline void scan_block32_avx512_vpopcnt(const uint64_t* code_words, size_t num_w
 // Kernel 3: Zen-4 Dual-Pumped 256-bit FastScan LUT (strictly YMM registers, zero ZMM spills).
 // Accumulates into uint16_t in chunks of up to 64 groups (max 64 * 60 = 3840 << 65535),
 // widening cleanly to int32_t for arbitrary D_pad with zero overflow risk.
+#if defined(BITSTRATA_USE_RUNTIME_DISPATCH)
+__attribute__((target("avx2,fma,popcnt")))
+inline void scan_block32_split256_avx2(const uint8_t* packed_nibbles, size_t num_groups4,
+                                       const uint8_t* lut, int32_t out_s_int[32]) noexcept {
+    std::memset(out_s_int, 0, 32 * sizeof(int32_t));
+    const __m256i mask_lo = _mm256_set1_epi8(0x0F);
+    const __m256i mask_u16 = _mm256_set1_epi16(0x00FF);
+    constexpr size_t kChunkGroups = 64;
+    for (size_t g_start = 0; g_start < num_groups4; g_start += kChunkGroups) {
+        const size_t g_end = (g_start + kChunkGroups < num_groups4)
+                                 ? (g_start + kChunkGroups)
+                                 : num_groups4;
+        __m256i acc_even = _mm256_setzero_si256();
+        __m256i acc_odd = _mm256_setzero_si256();
+        for (size_t g = g_start; g < g_end; ++g) {
+            const __m128i raw16 = _mm_loadu_si128(
+                reinterpret_cast<const __m128i*>(packed_nibbles + g * 16));
+            const __m128i hi16 = _mm_srli_epi16(raw16, 4);
+            const __m256i nib = _mm256_and_si256(_mm256_set_m128i(hi16, raw16), mask_lo);
+            const __m256i lut256 = _mm256_broadcastsi128_si256(
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(lut + g * 16)));
+            const __m256i vals = _mm256_shuffle_epi8(lut256, nib);
+            acc_even = _mm256_add_epi16(acc_even, _mm256_and_si256(vals, mask_u16));
+            acc_odd = _mm256_add_epi16(acc_odd, _mm256_srli_epi16(vals, 8));
+        }
+        alignas(32) uint16_t even_arr[16];
+        alignas(32) uint16_t odd_arr[16];
+        _mm256_store_si256(reinterpret_cast<__m256i*>(even_arr), acc_even);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(odd_arr), acc_odd);
+        for (size_t i = 0; i < 8; ++i) {
+            out_s_int[2 * i] += static_cast<int32_t>(even_arr[i]);
+            out_s_int[2 * i + 1] += static_cast<int32_t>(odd_arr[i]);
+            out_s_int[16 + 2 * i] += static_cast<int32_t>(even_arr[8 + i]);
+            out_s_int[16 + 2 * i + 1] += static_cast<int32_t>(odd_arr[8 + i]);
+        }
+    }
+}
+#endif
+
 inline void scan_block32_zen4_split256(const uint8_t* packed_nibbles, size_t num_groups4,
                                        const uint8_t* lut, int32_t out_s_int[32]) noexcept {
+#if defined(BITSTRATA_USE_RUNTIME_DISPATCH)
+    if (detect_runtime_simd() >= RuntimeSimdLevel::Avx2Fma) {
+        scan_block32_split256_avx2(packed_nibbles, num_groups4, lut, out_s_int);
+        return;
+    }
+#endif
 #if defined(__AVX2__)
     std::memset(out_s_int, 0, 32 * sizeof(int32_t));
     const __m256i mask_lo = _mm256_set1_epi8(0x0F);
@@ -393,8 +621,96 @@ inline int32_t dot_u4_q_i8_scalar(const uint8_t* u4_nibbles, const int8_t* q_i8,
 //   - AVX-512BW / AVX2: EVERY maddubs_epi16 step (max pair magnitude 15*128*2 = 3,840 << 32,767)
 //     is widened IMMEDIATELY into int32_t via madd_epi16(prod, ones16) + add_epi32.
 //   - Max full dot for D_pad=16384: 16384 * 15 * 128 = 31,457,280 << INT32_MAX (2,147,483,647).
+#if defined(BITSTRATA_USE_RUNTIME_DISPATCH)
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wuninitialized"
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+#endif
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512vpopcntdq,avx512vnni")))
+inline int32_t dot_u4_q_i8_range_avx512_vnni(const uint8_t* u4_nibbles, const int8_t* q_i8,
+                                             size_t start_chunk, size_t end_chunk) noexcept {
+    const __m256i mask_lo = _mm256_set1_epi8(0x0F);
+    __m512i acc32 = _mm512_setzero_si512();
+    for (size_t k = start_chunk; k < end_chunk; ++k) {
+        const __m256i raw = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(u4_nibbles + k * 32));
+        const __m256i lo = _mm256_and_si256(raw, mask_lo);
+        const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(raw, 4), mask_lo);
+        const __m512i u4_512 = _mm512_inserti64x4(_mm512_zextsi256_si512(lo), hi, 1);
+        const __m512i q_512 = _mm512_loadu_si512(q_i8 + k * 64);
+        acc32 = _mm512_dpbusd_epi32(acc32, u4_512, q_512);
+    }
+    return _mm512_reduce_add_epi32(acc32);
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512vpopcntdq")))
+inline int32_t dot_u4_q_i8_range_avx512_bw(const uint8_t* u4_nibbles, const int8_t* q_i8,
+                                           size_t start_chunk, size_t end_chunk) noexcept {
+    const __m256i mask_lo = _mm256_set1_epi8(0x0F);
+    const __m512i ones16 = _mm512_set1_epi16(1);
+    __m512i acc32 = _mm512_setzero_si512();
+    for (size_t k = start_chunk; k < end_chunk; ++k) {
+        const __m256i raw = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(u4_nibbles + k * 32));
+        const __m256i lo = _mm256_and_si256(raw, mask_lo);
+        const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(raw, 4), mask_lo);
+        const __m512i u4_512 = _mm512_inserti64x4(_mm512_zextsi256_si512(lo), hi, 1);
+        const __m512i q_512 = _mm512_loadu_si512(q_i8 + k * 64);
+        const __m512i prod16 = _mm512_maddubs_epi16(u4_512, q_512);
+        acc32 = _mm512_add_epi32(acc32, _mm512_madd_epi16(prod16, ones16));
+    }
+    return _mm512_reduce_add_epi32(acc32);
+}
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+
+__attribute__((target("avx2,fma,popcnt")))
+inline int32_t dot_u4_q_i8_range_avx2(const uint8_t* u4_nibbles, const int8_t* q_i8,
+                                      size_t start_chunk, size_t end_chunk) noexcept {
+    const __m256i mask_lo = _mm256_set1_epi8(0x0F);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    __m256i acc32_lo = _mm256_setzero_si256();
+    __m256i acc32_hi = _mm256_setzero_si256();
+    for (size_t k = start_chunk; k < end_chunk; ++k) {
+        const __m256i raw = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(u4_nibbles + k * 32));
+        const __m256i lo = _mm256_and_si256(raw, mask_lo);
+        const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(raw, 4), mask_lo);
+        const __m256i q_lo = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(q_i8 + k * 64));
+        const __m256i q_hi = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(q_i8 + k * 64 + 32));
+        const __m256i p_lo = _mm256_maddubs_epi16(lo, q_lo);
+        const __m256i p_hi = _mm256_maddubs_epi16(hi, q_hi);
+        acc32_lo = _mm256_add_epi32(acc32_lo, _mm256_madd_epi16(p_lo, ones16));
+        acc32_hi = _mm256_add_epi32(acc32_hi, _mm256_madd_epi16(p_hi, ones16));
+    }
+    const __m256i acc32 = _mm256_add_epi32(acc32_lo, acc32_hi);
+    const __m128i s128 = _mm_add_epi32(_mm256_castsi256_si128(acc32),
+                                       _mm256_extracti128_si256(acc32, 1));
+    const __m128i s64 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, _MM_SHUFFLE(1, 0, 3, 2)));
+    const __m128i s32 = _mm_add_epi32(s64, _mm_shuffle_epi32(s64, _MM_SHUFFLE(0, 1, 0, 1)));
+    return _mm_cvtsi128_si32(s32);
+}
+#endif
+
 inline int32_t dot_u4_q_i8_range_simd(const uint8_t* u4_nibbles, const int8_t* q_i8,
                                       size_t start_chunk, size_t end_chunk) noexcept {
+#if defined(BITSTRATA_USE_RUNTIME_DISPATCH)
+    const RuntimeSimdLevel lvl = detect_runtime_simd();
+    if (lvl == RuntimeSimdLevel::Avx512Vnni) {
+        return dot_u4_q_i8_range_avx512_vnni(u4_nibbles, q_i8, start_chunk, end_chunk);
+    }
+    if (lvl == RuntimeSimdLevel::Avx512Vpopcnt) {
+        return dot_u4_q_i8_range_avx512_bw(u4_nibbles, q_i8, start_chunk, end_chunk);
+    }
+    if (lvl == RuntimeSimdLevel::Avx2Fma) {
+        return dot_u4_q_i8_range_avx2(u4_nibbles, q_i8, start_chunk, end_chunk);
+    }
+    return dot_u4_q_i8_range_scalar(u4_nibbles, q_i8, start_chunk, end_chunk);
+#else
 #if defined(__AVX512VNNI__) && defined(__AVX512F__) && defined(__AVX512BW__)
     const __m256i mask_lo = _mm256_set1_epi8(0x0F);
     __m512i acc32 = _mm512_setzero_si512();
@@ -450,6 +766,7 @@ inline int32_t dot_u4_q_i8_range_simd(const uint8_t* u4_nibbles, const int8_t* q
     return _mm_cvtsi128_si32(s32);
 #else
     return dot_u4_q_i8_range_scalar(u4_nibbles, q_i8, start_chunk, end_chunk);
+#endif
 #endif
 }
 

@@ -9,7 +9,9 @@
 
 #include "aligned_alloc.hpp"
 
-#if defined(__AVX512F__) || defined(__AVX2__)
+#if (defined(BITSTRATA_RUNTIME_DISPATCH) && !defined(BITSTRATA_FORCE_SCALAR) && \
+     (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))) || \
+    defined(__AVX512F__) || defined(__AVX2__)
 #include <immintrin.h>
 #endif
 
@@ -84,7 +86,118 @@ public:
     }
 
 private:
+#if defined(BITSTRATA_RUNTIME_DISPATCH) && !defined(BITSTRATA_FORCE_SCALAR) && \
+    (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+    __attribute__((target("avx512f")))
+    static void apply_signs_avx512(float* x, const float* s, size_t n) noexcept {
+        size_t i = 0;
+        for (; i + 16 <= n; i += 16) {
+            _mm512_storeu_ps(x + i, _mm512_mul_ps(_mm512_loadu_ps(x + i), _mm512_loadu_ps(s + i)));
+        }
+        for (; i < n; ++i) x[i] *= s[i];
+    }
+    __attribute__((target("avx2,fma")))
+    static void apply_signs_avx2(float* x, const float* s, size_t n) noexcept {
+        size_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            _mm256_storeu_ps(x + i, _mm256_mul_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(s + i)));
+        }
+        for (; i < n; ++i) x[i] *= s[i];
+    }
+    __attribute__((target("avx512f")))
+    static void apply_scale_avx512(float* x, float scale, size_t n) noexcept {
+        const __m512 vscale = _mm512_set1_ps(scale);
+        size_t i = 0;
+        for (; i + 16 <= n; i += 16) {
+            _mm512_storeu_ps(x + i, _mm512_mul_ps(_mm512_loadu_ps(x + i), vscale));
+        }
+        for (; i < n; ++i) x[i] *= scale;
+    }
+    __attribute__((target("avx2,fma")))
+    static void apply_scale_avx2(float* x, float scale, size_t n) noexcept {
+        const __m256 vscale = _mm256_set1_ps(scale);
+        size_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            _mm256_storeu_ps(x + i, _mm256_mul_ps(_mm256_loadu_ps(x + i), vscale));
+        }
+        for (; i < n; ++i) x[i] *= scale;
+    }
+    __attribute__((target("avx512f")))
+    static void fwht_in_place_avx512(float* x, size_t n) noexcept {
+        for (size_t len = 1; len < n; len <<= 1) {
+            const size_t step = len << 1;
+            if (len >= 16) {
+                for (size_t base = 0; base < n; base += step) {
+                    for (size_t off = 0; off < len; off += 16) {
+                        const __m512 u = _mm512_loadu_ps(x + base + off);
+                        const __m512 v = _mm512_loadu_ps(x + base + off + len);
+                        _mm512_storeu_ps(x + base + off, _mm512_add_ps(u, v));
+                        _mm512_storeu_ps(x + base + off + len, _mm512_sub_ps(u, v));
+                    }
+                }
+                continue;
+            }
+            for (size_t base = 0; base < n; base += step) {
+                for (size_t off = 0; off < len; ++off) {
+                    const float u = x[base + off];
+                    const float v = x[base + off + len];
+                    x[base + off] = u + v;
+                    x[base + off + len] = u - v;
+                }
+            }
+        }
+    }
+    __attribute__((target("avx2,fma")))
+    static void fwht_in_place_avx2(float* x, size_t n) noexcept {
+        for (size_t len = 1; len < n; len <<= 1) {
+            const size_t step = len << 1;
+            if (len >= 8) {
+                for (size_t base = 0; base < n; base += step) {
+                    for (size_t off = 0; off < len; off += 8) {
+                        const __m256 u = _mm256_loadu_ps(x + base + off);
+                        const __m256 v = _mm256_loadu_ps(x + base + off + len);
+                        _mm256_storeu_ps(x + base + off, _mm256_add_ps(u, v));
+                        _mm256_storeu_ps(x + base + off + len, _mm256_sub_ps(u, v));
+                    }
+                }
+                continue;
+            }
+            for (size_t base = 0; base < n; base += step) {
+                for (size_t off = 0; off < len; ++off) {
+                    const float u = x[base + off];
+                    const float v = x[base + off + len];
+                    x[base + off] = u + v;
+                    x[base + off + len] = u - v;
+                }
+            }
+        }
+    }
+    static bool runtime_has_avx512f() noexcept {
+        static const bool v = []() noexcept -> bool {
+#if defined(__GNUC__) && !defined(__clang__)
+            __builtin_cpu_init();
+#endif
+            return __builtin_cpu_supports("avx512f") != 0;
+        }();
+        return v;
+    }
+    static bool runtime_has_avx2_fma() noexcept {
+        static const bool v = []() noexcept -> bool {
+#if defined(__GNUC__) && !defined(__clang__)
+            __builtin_cpu_init();
+#endif
+            return (__builtin_cpu_supports("avx2") != 0) && (__builtin_cpu_supports("fma") != 0);
+        }();
+        return v;
+    }
+#endif
+
     static void apply_signs(float* x, const float* s, size_t n) noexcept {
+#if defined(BITSTRATA_RUNTIME_DISPATCH) && !defined(BITSTRATA_FORCE_SCALAR) && \
+    (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+        if (runtime_has_avx512f()) { apply_signs_avx512(x, s, n); return; }
+        if (runtime_has_avx2_fma()) { apply_signs_avx2(x, s, n); return; }
+#endif
         size_t i = 0;
 #if defined(__AVX512F__)
         for (; i + 16 <= n; i += 16) {
@@ -105,6 +218,11 @@ private:
     }
 
     static void apply_scale(float* x, float scale, size_t n) noexcept {
+#if defined(BITSTRATA_RUNTIME_DISPATCH) && !defined(BITSTRATA_FORCE_SCALAR) && \
+    (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+        if (runtime_has_avx512f()) { apply_scale_avx512(x, scale, n); return; }
+        if (runtime_has_avx2_fma()) { apply_scale_avx2(x, scale, n); return; }
+#endif
         size_t i = 0;
 #if defined(__AVX512F__)
         const __m512 vscale = _mm512_set1_ps(scale);
@@ -125,6 +243,11 @@ private:
     }
 
     static void fwht_in_place(float* x, size_t n) noexcept {
+#if defined(BITSTRATA_RUNTIME_DISPATCH) && !defined(BITSTRATA_FORCE_SCALAR) && \
+    (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+        if (runtime_has_avx512f()) { fwht_in_place_avx512(x, n); return; }
+        if (runtime_has_avx2_fma()) { fwht_in_place_avx2(x, n); return; }
+#endif
         for (size_t len = 1; len < n; len <<= 1) {
             const size_t step = len << 1;
 #if defined(__AVX512F__)

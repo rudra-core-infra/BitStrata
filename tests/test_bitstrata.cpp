@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "bitstrata/aligned_alloc.hpp"
+#include "bitstrata/c_api.h"
 #include "bitstrata/compressed_csr.hpp"
 #include "bitstrata/dataset_io.hpp"
 #include "bitstrata/fht_kac.hpp"
@@ -1114,8 +1115,120 @@ static void test_pipnn_determinism_and_bstrv400_compat() {
     std::cout << "  PASS (PiPNN deterministic + Vamana parity + BSTRv400/BSTRv310 verified)\n";
 }
 
+static void test_streaming_pipnn_and_c_api() {
+    std::cout << "[TEST 19] Streaming bounded PiPNN (1T==4T) & C-ABI round-trip...\n";
+    SyntheticConfig cfg;
+    cfg.num_base = 2048;
+    cfg.num_queries = 48;
+    cfg.dim = 128;
+    cfg.num_clusters = 16;
+    cfg.cluster_spread = 1.0f;
+    cfg.intra_std = 0.65f;
+    cfg.anisotropy_ratio = 5.0f;
+    cfg.seed = 19191U;
+    const auto ds = generate_clustered_anisotropic(cfg);
+    const auto gt = compute_exact_gt(ds.base, ds.queries, 10);
+
+    // 1. Validate streaming bounded PiPNN build determinism via C-ABI (1T build == 4T build).
+    const char* simd = bs_active_simd();
+    check_true(simd != nullptr && simd[0] != '\0', "bs_active_simd returned null/empty");
+
+    // Verify invalid argument error handling without throwing across C boundary.
+    bs_index_t* bad = bs_create(0, 0, "pipnn", "auto", 4, 2.2f);
+    check_true(bad == nullptr && bs_last_error()[0] != '\0', "bs_create(dim=0) should fail");
+
+    bs_index_t* idx1 = bs_create(static_cast<int>(cfg.dim), 0, "pipnn", "auto", 4, 2.2f);
+    bs_index_t* idx4 = bs_create(static_cast<int>(cfg.dim), 0, "pipnn", "auto", 4, 2.2f);
+    check_true(idx1 != nullptr && idx4 != nullptr, "bs_create failed");
+
+    check_true(bs_fit(idx1, ds.base.data.data(), ds.base.count, 1) == 0, bs_last_error());
+    check_true(bs_fit(idx4, ds.base.data.data(), ds.base.count, 4) == 0, bs_last_error());
+
+    const uint32_t k = 10;
+    const size_t total = cfg.num_queries * k;
+    std::vector<uint32_t> ids1(total), ids4(total), ids_n8_1(total), ids_n8_4(total), ids_ld(total), ids_lfp(total);
+    std::vector<float> d1(total), d4(total), dn8_1(total), dn8_4(total), dld(total), dlfp(total);
+
+    check_true(bs_search(idx1, ds.queries.data.data(), cfg.num_queries, static_cast<int>(k),
+                         128, 32, "auto", 1, 1, ids1.data(), d1.data()) == 0, bs_last_error());
+    check_true(bs_search(idx4, ds.queries.data.data(), cfg.num_queries, static_cast<int>(k),
+                         128, 32, "auto", 1, 4, ids4.data(), d4.data()) == 0, bs_last_error());
+
+    for (size_t i = 0; i < total; ++i) {
+        check_true(ids1[i] == ids4[i] && d1[i] == d4[i],
+                   "Streaming PiPNN C-ABI 1T != 4T result mismatch");
+    }
+
+    // 2. bs_drop_raw -> auto switches to Nested 4+4 with 1T == 4T determinism.
+    check_true(bs_drop_raw(idx4) == 0, bs_last_error());
+    check_true(bs_search(idx4, ds.queries.data.data(), cfg.num_queries, static_cast<int>(k),
+                         128, 32, "auto", 1, 1, ids_n8_1.data(), dn8_1.data()) == 0, bs_last_error());
+    check_true(bs_search(idx4, ds.queries.data.data(), cfg.num_queries, static_cast<int>(k),
+                         128, 32, "auto", 1, 4, ids_n8_4.data(), dn8_4.data()) == 0, bs_last_error());
+    for (size_t i = 0; i < total; ++i) {
+        check_true(ids_n8_1[i] == ids_n8_4[i] && dn8_1[i] == dn8_4[i],
+                   "C-ABI Nested8 1T != 4T mismatch");
+    }
+
+    // Compute recalls vs exact ground truth.
+    auto compute_recall = [&](const std::vector<uint32_t>& got) -> double {
+        size_t hits = 0;
+        for (size_t q = 0; q < cfg.num_queries; ++q) {
+            for (size_t j = 0; j < k; ++j) {
+                const int32_t gid = static_cast<int32_t>(got[q * k + j]);
+                for (size_t g = 0; g < k; ++g) {
+                    if (gt.row(q)[g] == gid) {
+                        ++hits;
+                        break;
+                    }
+                }
+            }
+        }
+        return static_cast<double>(hits) / static_cast<double>(cfg.num_queries * k);
+    };
+
+    const double r_fp32 = compute_recall(ids4);
+    const double r_n8 = compute_recall(ids_n8_4);
+    check_true(r_fp32 >= 0.95, "C-ABI FP32 recall < 0.95");
+    check_true(r_n8 >= 0.90, "C-ABI Nested8 recall < 0.90");
+
+    // 3. bs_save / bs_load round-trip (without and with optional_xb).
+    const std::string tmp_path = "/tmp/bitstrata_v41_capi_test.bstr";
+    check_true(bs_save(idx4, tmp_path.c_str()) == 0, bs_last_error());
+
+    bs_index_t* loaded_n8 = bs_create(static_cast<int>(cfg.dim), 0, "pipnn", "auto", 4, 2.2f);
+    check_true(bs_load(loaded_n8, tmp_path.c_str(), nullptr, 0) == 0, bs_last_error());
+    check_true(bs_search(loaded_n8, ds.queries.data.data(), cfg.num_queries, static_cast<int>(k),
+                         128, 32, "auto", 1, 4, ids_ld.data(), dld.data()) == 0, bs_last_error());
+    for (size_t i = 0; i < total; ++i) {
+        check_true(ids_ld[i] == ids_n8_4[i] && dld[i] == dn8_4[i],
+                   "C-ABI bs_load(nested8) mismatch");
+    }
+
+    bs_index_t* loaded_fp = bs_create(static_cast<int>(cfg.dim), 0, "pipnn", "auto", 4, 2.2f);
+    check_true(bs_load(loaded_fp, tmp_path.c_str(), ds.base.data.data(), ds.base.count) == 0, bs_last_error());
+    check_true(bs_search(loaded_fp, ds.queries.data.data(), cfg.num_queries, static_cast<int>(k),
+                         128, 32, "auto", 1, 4, ids_lfp.data(), dlfp.data()) == 0, bs_last_error());
+    for (size_t i = 0; i < total; ++i) {
+        check_true(ids_lfp[i] == ids4[i] && dlfp[i] == d4[i],
+                   "C-ABI bs_load(fp32) mismatch");
+    }
+    std::remove(tmp_path.c_str());
+
+    bs_destroy(loaded_fp);
+    bs_destroy(loaded_n8);
+    bs_destroy(idx4);
+    bs_destroy(idx1);
+
+    std::cout << "  simd=" << simd
+              << "  fp32 R@10=" << std::fixed << std::setprecision(4) << r_fp32
+              << "  nested8 R@10=" << r_n8
+              << "  1T==4T=PASS  save/load=PASS\n";
+    std::cout << "  PASS (Streaming PiPNN deterministic + full C-ABI lifecycle verified)\n";
+}
+
 int main() {
-    std::cout << "=== BitStrata v4.0 Verification Suite ===\n";
+    std::cout << "=== BitStrata v4.1 (v1.1.0) Verification Suite ===\n";
     test_fht_kac_orthogonality();
     test_kernel_bit_exactness();
     test_ex3_packing_and_msb_consistency();
@@ -1134,11 +1247,12 @@ int main() {
     test_turboslice_and_elastic_parity();
     test_nested8_rerank_and_determinism();
     test_pipnn_determinism_and_bstrv400_compat();
+    test_streaming_pipnn_and_c_api();
 
     if (g_failures > 0) {
         std::cerr << "\nFAILED with " << g_failures << " failure(s).\n";
         return 1;
     }
-    std::cout << "\nALL 18 VERIFICATION SUITES PASSED (0 failures).\n";
+    std::cout << "\nALL 19 VERIFICATION SUITES PASSED (0 failures).\n";
     return 0;
 }
