@@ -1,0 +1,42 @@
+name: Build manylinux_2_28 Wheel
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build_wheel:
+    runs-on: ubuntu-latest
+    container:
+      image: quay.io/pypa/manylinux_2_28_x86_64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile portable runtime-dispatched libbitstrata.so
+        run: |
+          make clean
+          make shared-portable
+          objdump -T build/libbitstrata.so | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -n 5
+          cp -f build/libbitstrata.so python/bitstrata/libbitstrata.so
+
+      - name: Build and retag manylinux_2_28_x86_64 wheel
+        run: |
+          /opt/python/cp312-cp312/bin/python -m pip install --upgrade pip build wheel numpy
+          /opt/python/cp312-cp312/bin/python -m build --wheel --outdir dist/
+          /opt/python/cp312-cp312/bin/wheel tags --platform-tag manylinux_2_28_x86_64 --remove dist/*.whl
+          ls -lh dist/
+          unzip -l dist/*.whl
+
+      - name: Test wheel install & Python API
+        run: |
+          /opt/python/cp312-cp312/bin/python -m pip install --force-reinstall dist/*.whl
+          /opt/python/cp312-cp312/bin/python -c "import bitstrata; print('active_simd =', bitstrata.active_simd())"
+          /opt/python/cp312-cp312/bin/python tests/test_python_api.py
+
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bitstrata-manylinux-2-28-wheel
+          path: dist/*.whl
