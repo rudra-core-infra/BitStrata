@@ -1,15 +1,30 @@
 # BitStrata (`v1.1.0` / Engine v4.1)
 
+[[https://img.shields.io/pypi/v/bitstrata.svg]](https://pypi.org/project/bitstrata/1.1.0/)
+[[https://github.com/rudra-core-infra/BitStrata/actions/workflows/ci.yml/badge.svg]](https://github.com/rudra-core-infra/BitStrata/actions/workflows/ci.yml)
+[[https://img.shields.io/badge/License-AGPL--3.0--only-blue.svg]](LICENSE)
+
 **Zero-dependency, pure C++20 high-dimensional vector search (ANNS) engine** combining streaming `PiPNN` partition-local graph construction, `TurboSlice` rotated 4-bit prefix prefiltering, `Nested 4+4` (8-bit residual) zero-FP32 reranking, `32 KiB` L1D-resident visited hashing, delta-varint CSR compression, and runtime-dispatched `AVX-512` (`VNNI` + `VPOPCNTDQ`) / `AVX2+FMA` micro-kernels.
 
-- **Zero external dependencies:** Pure C++20 STL + `<immintrin.h>` + `<thread>`/`<atomic>` only.
-- **Universal Runtime-Dispatched C-ABI & Python API:** A single `221 KiB` `libbitstrata.so` runs safely on any x86_64 Linux CPU and automatically activates Zen-4 `avx512_vnni` when available.
-- **Bit-exact determinism:** Identical checksums across `1T == 2T == 8T == reversed query order`.
-- **Verified:** `19/19` test suites passing across Native Zen-4, Portable AVX2+FMA, Scalar, Runtime Dispatch, and `ASan+UBSan` (0 errors, 0 leaks).
+## Install (Linux x86_64, `glibc >= 2.28`)
+
+    pip install bitstrata
+
+A single `124 KiB` `py3-none-manylinux_2_28_x86_64` wheel ships a runtime-dispatched `libbitstrata.so` that automatically activates Zen-4 `avx512_vnni` when supported and falls back cleanly to `avx2_fma` or `scalar`.
+
+## Quick Start (Python)
+
+    import numpy as np
+    import bitstrata
+
+    print("Active SIMD:", bitstrata.active_simd())
+    idx = bitstrata.Index(dim=128, builder="pipnn")
+    idx.fit(xb, threads=8)
+    ids, dists = idx.search(xq, k=10, ef=64, rerank_k=32)
 
 ## Verified Real-Silicon Benchmarks
 
-Measured apples-to-apples on **AMD Ryzen 5 8600G Zen 4 (6C/12T, AVX-512F/BW/VL/VPOPCNTDQ/VNNI, 16 GB DDR5-5200, Ubuntu WSL2)** using OS `/proc/self/status` `VmRSS` & `VmHWM`. Full tables in [`BENCHMARKS.md`](BENCHMARKS.md).
+Measured apples-to-apples on **AMD Ryzen 5 8600G Zen 4 (6C/12T, AVX-512F/BW/VL/VPOPCNTDQ/VNNI, 16 GB DDR5-5200, Ubuntu WSL2)** using OS `/proc/self/status` `VmRSS` & `VmHWM`. Full tables and scripts in [`BENCHMARKS.md`](BENCHMARKS.md).
 
 ### SIFT1M (`1,000,000 x 128-D`, `Q=10,000`, `k=10`)
 
@@ -31,21 +46,15 @@ Measured apples-to-apples on **AMD Ryzen 5 8600G Zen 4 (6C/12T, AVX-512F/BW/VL/V
 | **~94.7% R@10 (1T / 8T)** | **1,110.6 / 3,150.6 QPS** @ 0.9474 | — | 676.3 / 2,152.6 QPS @ 0.9423 |
 | **Zero-FP32 `Nested8`** | **6,820.8 QPS** @ 0.9092 (**1,334 MiB**) | 3,010.5 QPS @ 0.8998 (`7,612 MiB`) | 2,998.7 QPS @ 0.9103 (`7,653 MiB`) |
 
-## Quick Start (Python & C++20)
+## Build From Source (C++20)
 
-    # C++20 native build & 19/19 verification suites
     make clean && make test && make -j8
-
-    # Portable runtime-dispatched shared library + Python API
-    make shared-portable
-    cp build/libbitstrata.so python/bitstrata/
+    make shared-portable && cp build/libbitstrata.so python/bitstrata/
     PYTHONPATH=python python3 tests/test_python_api.py
 
-    # Python usage
-    import numpy as np, bitstrata
-    idx = bitstrata.Index(dim=128, builder="pipnn")
-    idx.fit(xb, threads=8)
-    ids, dists = idx.search(xq, k=10, ef=64, rerank_k=32)
+- **Zero external dependencies:** Pure C++20 STL + `<immintrin.h>` + `<thread>`/`<atomic>` only.
+- **Bit-exact determinism:** Identical checksums across `1T == 2T == 8T == reversed query order`.
+- **Verified:** `19/19` test suites passing across Native Zen-4, Portable AVX2+FMA, Scalar, Runtime Dispatch, and `ASan+UBSan` (0 errors, 0 leaks).
 
 ## License
 

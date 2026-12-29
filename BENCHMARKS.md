@@ -40,3 +40,12 @@
 | FAISS 1.16.1 HNSW32 (`ef=96`) | 458.38 s | 1 / 8 | 1,253.2 / 3,682.9 | 0.8834 | 0.4000 | 7,652.9 |
 | FAISS 1.16.1 HNSW32 (`ef=128`) | 458.38 s | 1 / 8 | 974.8 / 2,998.7 | 0.9103 | 0.5000 | 7,652.9 |
 | FAISS 1.16.1 HNSW32 (`ef=192`) | 458.38 s | 1 / 8 | 676.3 / 2,152.6 | 0.9423 | 0.6000 | 7,652.9 |
+
+## 3. v1.1.0 (Engine v4.1) Streaming PiPNN Peak-RAM Verification (8T)
+
+| Dataset | Builder | v4.0 Build (8T) | v4.1 Build (8T) | v4.0 Peak `VmHWM` | v4.1 Peak `VmHWM` | Verified QPS / R@10 |
+|---|---|---:|---:|---:|---:|---|
+| SIFT1M (`1M x 128-D`) | Streaming `PiPNN` (`R=32`) | 44.30 s | **27.22 s** | 8,685.9 MiB | **1,614.9 MiB** | **48,284.9 QPS** @ **0.9759** (`ef=128`) |
+| GIST1M (`1M x 960-D`) | Streaming `PiPNN` (`R=48`) | 118.26 s | **85.35 s** | 10,406.7 MiB | **5,834.3 MiB** | **0.9254** R@10 (`ef=192`) |
+
+Runtime-dispatched `libbitstrata.so` (`221 KiB`, built via `make shared-portable` without `-march=native`) auto-detected `avx512_vnni` on Ryzen 5 8600G and passed `tests/test_python_api.py` (`pure4 0.7984`, `nested8 0.9062`, `fp32 0.9531`, `1T==4T=PASS`, `save/load=PASS`).
