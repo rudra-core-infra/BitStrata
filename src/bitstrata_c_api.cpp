@@ -292,7 +292,7 @@ int bs_search(const bs_index_t* idx, const float* xq, uint64_t nq,
 
 int bs_drop_raw(bs_index_t* idx) {
     try {
-        if (idx == nullptr) {
+        if (idx == nullptr || !idx->fitted) {
             set_error("index is null");
             return -1;
         }
