@@ -1227,8 +1227,477 @@ static void test_streaming_pipnn_and_c_api() {
     std::cout << "  PASS (Streaming PiPNN deterministic + full C-ABI lifecycle verified)\n";
 }
 
+static void test_degenerate_data_stress() {
+    std::cout << "[TEST 20] Degenerate data stress (zeros, duplicates, extremes, NaN/Inf reject)...\n";
+    constexpr size_t N = 96;
+    constexpr size_t D = 128;
+    constexpr size_t Q = 16;
+
+    // 1. All-zero vectors & queries.
+    std::vector<float> zeros(N * D, 0.0f);
+    std::vector<float> qzeros(Q * D, 0.0f);
+    HubGraphConfig hc;
+    hc.R = 16;
+    hc.builder = BuilderKind::PiPNN;
+    hc.build_nested8 = true;
+    hc.build_threads = 4;
+
+    HubGraphIndex g_zero;
+    (void)g_zero.build(zeros.data(), N, D, hc);
+    VectorSetF32 qz_set{Q, D, qzeros};
+    GraphSearchConfig gc;
+    gc.k = 10; gc.ef_min = 32; gc.ef_max = 64; gc.threads = 4; gc.rerank_k = 32;
+    std::vector<Candidate> r1, r4;
+    gc.threads = 1;
+    const auto mz1 = g_zero.search_batch(qz_set, gc, r1, nullptr, zeros.data());
+    gc.threads = 4;
+    const auto mz4 = g_zero.search_batch(qz_set, gc, r4, nullptr, zeros.data());
+    check_true(mz1.checksum == mz4.checksum, "All-zero 1T != 4T determinism failed");
+    for (const auto& c : r4) {
+        check_true(std::isfinite(c.dist), "All-zero search produced NaN/Inf distance");
+        check_true(c.id < N, "All-zero search produced out-of-range ID");
+    }
+
+    // 2. 100% identical duplicate non-zero vectors (leader collapse stress for PiPNN).
+    std::vector<float> dups(N * D, 0.0f);
+    for (size_t i = 0; i < N; ++i) {
+        for (size_t d = 0; d < D; ++d) {
+            dups[i * D + d] = std::sin(static_cast<float>(d + 1) * 0.13f);
+        }
+    }
+    std::vector<float> qdup(dups.begin(), dups.begin() + static_cast<std::ptrdiff_t>(Q * D));
+    HubGraphIndex g_dup;
+    (void)g_dup.build(dups.data(), N, D, hc);
+    VectorSetF32 qd_set{Q, D, qdup};
+    std::vector<Candidate> rd;
+    (void)g_dup.search_batch(qd_set, gc, rd, nullptr, nullptr);
+    for (const auto& c : rd) {
+        check_true(std::isfinite(c.dist), "Duplicate-vector search produced NaN/Inf distance");
+        check_true(c.id < N, "Duplicate-vector search produced out-of-range ID");
+    }
+
+    // 3. Extreme magnitudes (1e12 and 1e-12) without NaN/Inf or overflow.
+    std::mt19937 rng(20202U);
+    std::normal_distribution<float> gauss(0.0f, 1.0f);
+    std::vector<float> big(N * D), qbig(Q * D), tiny(N * D), qtiny(Q * D);
+    for (size_t i = 0; i < N * D; ++i) {
+        const float v = gauss(rng);
+        big[i] = v * 1e12f;
+        tiny[i] = v * 1e-12f;
+    }
+    for (size_t i = 0; i < Q * D; ++i) {
+        const float v = gauss(rng);
+        qbig[i] = v * 1e12f;
+        qtiny[i] = v * 1e-12f;
+    }
+    HubGraphIndex g_big, g_tiny;
+    (void)g_big.build(big.data(), N, D, hc);
+    (void)g_tiny.build(tiny.data(), N, D, hc);
+    std::vector<Candidate> rb, rt;
+    (void)g_big.search_batch(VectorSetF32{Q, D, qbig}, gc, rb, nullptr, nullptr);
+    (void)g_tiny.search_batch(VectorSetF32{Q, D, qtiny}, gc, rt, nullptr, nullptr);
+    for (const auto& c : rb) {
+        check_true(std::isfinite(c.dist), "1e12 search produced non-finite dist");
+    }
+    for (const auto& c : rt) {
+        check_true(std::isfinite(c.dist), "1e-12 search produced non-finite dist");
+    }
+
+    // 4. NaN / Inf rejection at build() and C-ABI boundaries.
+    std::vector<float> poisoned = dups;
+    poisoned[7] = std::numeric_limits<float>::quiet_NaN();
+    bool threw_nan = false;
+    try {
+        HubGraphIndex bad;
+        (void)bad.build(poisoned.data(), N, D, hc);
+    } catch (const std::invalid_argument&) {
+        threw_nan = true;
+    }
+    check_true(threw_nan, "HubGraphIndex::build did not reject NaN");
+
+    poisoned[7] = std::numeric_limits<float>::infinity();
+    bool threw_inf = false;
+    try {
+        HubGraphIndex bad;
+        (void)bad.build(poisoned.data(), N, D, hc);
+    } catch (const std::invalid_argument&) {
+        threw_inf = true;
+    }
+    check_true(threw_inf, "HubGraphIndex::build did not reject Inf");
+
+    std::cout << "  PASS (zeros, 100% duplicates, 1e12/1e-12, NaN/Inf reject all verified)\n";
+}
+
+static void test_weird_dims_and_tiny_graphs() {
+    std::cout << "[TEST 21] Weird dimensions & tiny graphs (pipnn + vamana, k>N, ef<k)...\n";
+    const std::vector<size_t> dims = {1, 3, 7, 63, 65, 127, 257, 513};
+    const std::vector<size_t> sizes = {1, 2, 5, 32};
+    std::mt19937 rng(21212U);
+    std::normal_distribution<float> gauss(0.0f, 1.0f);
+
+    for (size_t d : dims) {
+        for (size_t n : sizes) {
+            std::vector<float> xb(n * d);
+            std::vector<float> xq(4 * d);
+            for (float& v : xb) v = gauss(rng);
+            for (float& v : xq) v = gauss(rng);
+            VectorSetF32 qset{4, d, xq};
+
+            for (BuilderKind bk : {BuilderKind::PiPNN, BuilderKind::Vamana}) {
+                HubGraphConfig hc;
+                hc.R = 8;
+                hc.L_build = 0;  // Stress L_build == 0 guard on Vamana!
+                hc.builder = bk;
+                hc.build_nested8 = true;
+                hc.build_threads = 2;
+
+                HubGraphIndex g;
+                (void)g.build(xb.data(), n, d, hc);
+
+                // k=10 > n for n in {1,2,5}, and ef=2 < k!
+                GraphSearchConfig gc;
+                gc.k = 10;
+                gc.ef_min = 2;
+                gc.ef_max = 2;
+                gc.rerank_k = 16;
+                gc.rerank_mode = RerankMode::Auto;  // Nested8 path (raw == nullptr)
+                gc.threads = 2;
+
+                std::vector<Candidate> out;
+                (void)g.search_batch(qset, gc, out, nullptr, nullptr);
+                for (size_t qi = 0; qi < 4; ++qi) {
+                    const size_t max_valid = std::min<size_t>(n, 10);
+                    bool saw_sentinel = false;
+                    size_t valid_count = 0;
+                    uint64_t seen_mask = 0;
+                    for (size_t j = 0; j < 10; ++j) {
+                        const Candidate& c = out[qi * 10 + j];
+                        if (c.id == std::numeric_limits<uint32_t>::max()) {
+                            saw_sentinel = true;
+                            check_true(!std::isfinite(c.dist),
+                                       "Weird dim/tiny graph sentinel must have +inf dist");
+                        } else {
+                            check_true(!saw_sentinel,
+                                       "Weird dim/tiny graph valid slot appeared after sentinel");
+                            check_true(c.id < n && std::isfinite(c.dist),
+                                       "Weird dim/tiny graph valid slot invalid");
+                            const uint64_t bit = uint64_t{1} << c.id;
+                            check_true((seen_mask & bit) == 0,
+                                       "Weird dim/tiny graph duplicate ID in top-k");
+                            seen_mask |= bit;
+                            ++valid_count;
+                        }
+                    }
+                    check_true(valid_count >= 1 && valid_count <= max_valid,
+                               "Weird dim/tiny graph invalid valid_count");
+                    if (n == 1 || bk == BuilderKind::PiPNN) {
+                        check_true(valid_count == max_valid,
+                                   "Weird dim/tiny graph expected full reachable top-k");
+                    }
+                }
+            }
+        }
+    }
+    std::cout << "  PASS (64 weird-dim x tiny-N x builder configs verified, k>N & ef<k safe)\n";
+}
+
+static void test_corrupt_bstr_fuzzing() {
+    std::cout << "[TEST 22] Adversarial .bstr corruption & fuzzing...\n";
+    SyntheticConfig cfg;
+    cfg.num_base = 128;
+    cfg.num_queries = 8;
+    cfg.dim = 64;
+    cfg.num_clusters = 4;
+    cfg.seed = 22222U;
+    const auto ds = generate_clustered_anisotropic(cfg);
+
+    HubGraphConfig hc;
+    hc.R = 16;
+    hc.hub_ratio = 0.2f;
+    hc.builder = BuilderKind::PiPNN;
+    hc.build_nested8 = true;
+    hc.build_threads = 2;
+    HubGraphIndex g;
+    (void)g.build(ds.base.data.data(), ds.base.count, cfg.dim, hc);
+
+    const std::string valid_path = "/tmp/bitstrata_fuzz_valid.bstr";
+    const std::string bad_path = "/tmp/bitstrata_fuzz_bad.bstr";
+    g.save_index(valid_path);
+
+    std::vector<uint8_t> good_bytes;
+    {
+        std::ifstream ifs(valid_path, std::ios::binary | std::ios::ate);
+        const auto sz = static_cast<size_t>(ifs.tellg());
+        ifs.seekg(0, std::ios::beg);
+        good_bytes.resize(sz);
+        ifs.read(reinterpret_cast<char*>(good_bytes.data()), static_cast<std::streamsize>(sz));
+    }
+
+    auto expect_reject = [&](const std::vector<uint8_t>& buf, const char* label) {
+        {
+            std::ofstream ofs(bad_path, std::ios::binary | std::ios::trunc);
+            if (!buf.empty()) {
+                ofs.write(reinterpret_cast<const char*>(buf.data()),
+                          static_cast<std::streamsize>(buf.size()));
+            }
+        }
+        bool threw = false;
+        try {
+            HubGraphIndex loaded;
+            loaded.load_index(bad_path);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        check_true(threw, label);
+    };
+
+    // 1. Empty & truncated files.
+    expect_reject({}, "Empty .bstr not rejected");
+    expect_reject(std::vector<uint8_t>(good_bytes.begin(), good_bytes.begin() + 4), "4-byte .bstr not rejected");
+    expect_reject(std::vector<uint8_t>(good_bytes.begin(), good_bytes.begin() + 40), "40-byte .bstr not rejected");
+    expect_reject(std::vector<uint8_t>(good_bytes.begin(), good_bytes.end() - 16), "Truncated tail .bstr not rejected");
+
+    // 2. Bad magic.
+    {
+        auto b = good_bytes;
+        b[0] = 'X';
+        expect_reject(b, "Bad magic .bstr not rejected");
+    }
+    // 3. Huge overflow header N (offset 8 + 40 = 48).
+    {
+        auto b = good_bytes;
+        const uint64_t huge_n = 1000000000000000ULL;
+        std::memcpy(b.data() + 48, &huge_n, sizeof(huge_n));
+        expect_reject(b, "Huge overflow N header not rejected");
+    }
+    // 4. Out-of-bounds medoid ep_ (offset 8 + 12 = 20).
+    {
+        auto b = good_bytes;
+        const uint32_t bad_ep = 999999U;
+        std::memcpy(b.data() + 20, &bad_ep, sizeof(bad_ep));
+        expect_reject(b, "Out-of-bounds medoid not rejected");
+    }
+    // 5. Corrupt LEB128 CSR bytes (locate CSR arena by scanning header of CompressedCSR).
+    // Verify corrupting fvecs negative/empty file also fails cleanly.
+    const std::string bad_fvecs = "/tmp/bitstrata_bad.fvecs";
+    {
+        std::ofstream ofs(bad_fvecs, std::ios::binary | std::ios::trunc);
+        const int32_t bad_dim = 0x7FFFFFF0;
+        ofs.write(reinterpret_cast<const char*>(&bad_dim), sizeof(bad_dim));
+    }
+    bool fvecs_threw = false;
+    try {
+        (void)load_fvecs(bad_fvecs);
+    } catch (const std::exception&) {
+        fvecs_threw = true;
+    }
+    check_true(fvecs_threw, "Overflow fvecs dim header not rejected");
+    std::remove(bad_fvecs.c_str());
+
+    // 6. Verify C-ABI bs_load preserves previous valid index on corrupt file.
+    bs_index_t* holder = bs_create(64, 0, "pipnn", "auto", 4, 2.2f);
+    check_true(bs_load(holder, valid_path.c_str(), nullptr, 0) == 0, bs_last_error());
+    {
+        auto b = good_bytes;
+        b[0] = 'Z';
+        std::ofstream ofs(bad_path, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+    }
+    check_true(bs_load(holder, bad_path.c_str(), nullptr, 0) != 0,
+               "bs_load should fail on corrupt magic");
+    std::vector<uint32_t> ids(4 * 5);
+    std::vector<float> dists(4 * 5);
+    check_true(bs_search(holder, ds.queries.data.data(), 4, 5, 32, 0, "none", 1, 1,
+                         ids.data(), dists.data()) == 0,
+               "Previous valid index corrupted after failed bs_load");
+    bs_destroy(holder);
+
+    // 7. Corrupt csr neighbor ID directly via raw CompressedCSR stream.
+    {
+        std::vector<std::vector<uint32_t>> adj(16);
+        adj[0] = {1, 2, 3};
+        CompressedCSR csr;
+        csr.build(adj);
+        std::string csr_path = "/tmp/bitstrata_bad_csr.bin";
+        {
+            std::ofstream ofs(csr_path, std::ios::binary | std::ios::trunc);
+            csr.write_binary(ofs);
+        }
+        std::vector<uint8_t> cbuf;
+        {
+            std::ifstream ifs(csr_path, std::ios::binary | std::ios::ate);
+            const auto sz = static_cast<size_t>(ifs.tellg());
+            ifs.seekg(0, std::ios::beg);
+            cbuf.resize(sz);
+            ifs.read(reinterpret_cast<char*>(cbuf.data()), static_cast<std::streamsize>(sz));
+        }
+        // Last 3 bytes are varints {1, 1, 1}; set first to 0x7F (127 >= 16)!
+        cbuf[cbuf.size() - 3] = 0x7FU;
+        {
+            std::ofstream ofs(csr_path, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(cbuf.data()), static_cast<std::streamsize>(cbuf.size()));
+        }
+        bool csr_threw = false;
+        try {
+            std::ifstream ifs(csr_path, std::ios::binary);
+            CompressedCSR bad_csr;
+            bad_csr.read_binary(ifs, cbuf.size(), 16);
+        } catch (const std::exception&) {
+            csr_threw = true;
+        }
+        check_true(csr_threw, "Out-of-range CSR neighbor ID not rejected");
+
+        // Unterminated LEB128 varint (MSB set on final byte).
+        cbuf[cbuf.size() - 1] = 0x81U;
+        {
+            std::ofstream ofs(csr_path, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(cbuf.data()), static_cast<std::streamsize>(cbuf.size()));
+        }
+        bool leb_threw = false;
+        try {
+            std::ifstream ifs(csr_path, std::ios::binary);
+            CompressedCSR bad_csr;
+            bad_csr.read_binary(ifs, cbuf.size(), 16);
+        } catch (const std::exception&) {
+            leb_threw = true;
+        }
+        check_true(leb_threw, "Unterminated LEB128 varint not rejected");
+        std::remove(csr_path.c_str());
+    }
+
+    std::remove(valid_path.c_str());
+    std::remove(bad_path.c_str());
+    std::cout << "  PASS (truncation, bad magic, overflow N/medoid/fvecs, bad CSR ID & LEB128 rejected)\n";
+}
+
+static void test_l1_visited_wraparound_and_high_ef() {
+    std::cout << "[TEST 23] L1VisitedSet >70k reset wraparound & high-ef stress...\n";
+    constexpr size_t N = 12000;
+    L1VisitedSet vis;
+    vis.init(N);
+
+    // 70,000 resets with forced overflow past uint16_t wraparound boundary (65,535 -> 0).
+    for (uint32_t iter = 0; iter < 70000U; ++iter) {
+        vis.reset();
+        const uint32_t probe = (iter * 37U) % static_cast<uint32_t>(N);
+        check_true(!vis.test_and_set(probe), "Stale hit detected after reset()");
+        check_true(vis.test_and_set(probe), "Duplicate hit missed within same query");
+        if ((iter % 17500U) == 0U) {
+            for (uint32_t id = 0; id < 6300U; ++id) {
+                (void)vis.test_and_set(id);
+            }
+            check_true(vis.is_overflowed(), "Expected L1VisitedSet overflow past 6144");
+            check_true(vis.test_and_set(probe % 6300U), "Overflowed set lost entry");
+            check_true(!vis.test_and_set(9999U), "Overflowed set falsely marked unseen ID");
+        }
+    }
+
+    // Also stress graph search with ef=2048 (clamped safely to kMaxEf=512).
+    SyntheticConfig cfg;
+    cfg.num_base = 640;
+    cfg.num_queries = 16;
+    cfg.dim = 128;
+    cfg.num_clusters = 8;
+    cfg.seed = 23232U;
+    const auto ds = generate_clustered_anisotropic(cfg);
+    HubGraphIndex g;
+    HubGraphConfig hc;
+    hc.R = 32;
+    hc.builder = BuilderKind::PiPNN;
+    hc.build_threads = 2;
+    (void)g.build(ds.base.data.data(), ds.base.count, cfg.dim, hc);
+
+    GraphSearchConfig gc;
+    gc.k = 10;
+    gc.ef_min = 512;
+    gc.ef_max = 2048;
+    gc.threads = 2;
+    std::vector<Candidate> out;
+    (void)g.search_batch(ds.queries, gc, out, nullptr, ds.base.data.data());
+    for (const auto& c : out) {
+        check_true(c.id < cfg.num_base && std::isfinite(c.dist), "High-ef search output invalid");
+    }
+    std::cout << "  PASS (70,000 resets, overflow transitions, and ef=2048 clamp verified)\n";
+}
+
+static void test_c_api_hostile_lifecycle_abuse() {
+    std::cout << "[TEST 24] C-ABI hostile lifecycle abuse (nulls, double-fit, double-drop, bad args)...\n";
+    // Null destroys and invalid create calls.
+    bs_destroy(nullptr);
+    check_true(bs_create(0, 0, "pipnn", "auto", 4, 2.2f) == nullptr, "dim=0 accepted");
+    check_true(bs_create(-4, 0, "pipnn", "auto", 4, 2.2f) == nullptr, "dim<0 accepted");
+    check_true(bs_create(128, -1, "pipnn", "auto", 4, 2.2f) == nullptr, "degree<0 accepted");
+    check_true(bs_create(128, 65, "pipnn", "auto", 4, 2.2f) == nullptr, "degree>64 accepted");
+    check_true(bs_create(128, 0, "bogus", "auto", 4, 2.2f) == nullptr, "bad builder accepted");
+    check_true(bs_create(128, 0, "pipnn", "bogus", 4, 2.2f) == nullptr, "bad prefilter accepted");
+    check_true(bs_create(128, 0, "pipnn", "auto", 3, 2.2f) == nullptr, "bq=3 accepted");
+    check_true(bs_create(128, 0, "pipnn", "auto", 4, std::numeric_limits<float>::quiet_NaN()) == nullptr,
+               "NaN slice_z accepted");
+    check_true(bs_create(128, 0, "pipnn", "auto", 4, -1.0f) == nullptr, "negative slice_z accepted");
+
+    // Null calls on remaining API.
+    check_true(bs_fit(nullptr, nullptr, 0, 1) != 0, "bs_fit(nullptr) accepted");
+    check_true(bs_search(nullptr, nullptr, 1, 10, 32, 0, "auto", 1, 1, nullptr, nullptr) != 0,
+               "bs_search(nullptr) accepted");
+    check_true(bs_drop_raw(nullptr) != 0, "bs_drop_raw(nullptr) accepted");
+    check_true(bs_save(nullptr, "/tmp/never.bstr") != 0, "bs_save(nullptr) accepted");
+    check_true(bs_load(nullptr, "/tmp/never.bstr", nullptr, 0) != 0, "bs_load(nullptr) accepted");
+
+    bs_index_t* idx = bs_create(64, 0, "pipnn", "auto", 4, 2.2f);
+    check_true(idx != nullptr, bs_last_error());
+
+    // Search & save before fit must fail cleanly.
+    std::vector<float> xb(32 * 64, 0.25f);
+    std::vector<float> xq(4 * 64, 0.25f);
+    std::vector<uint32_t> ids(4 * 5);
+    std::vector<float> dists(4 * 5);
+    check_true(bs_search(idx, xq.data(), 4, 5, 32, 0, "auto", 1, 1, ids.data(), dists.data()) != 0,
+               "search before fit accepted");
+    check_true(bs_save(idx, "/tmp/never_fit.bstr") != 0, "save before fit accepted");
+
+    // Fit twice (must cleanly replace state with 0 leaks).
+    check_true(bs_fit(idx, xb.data(), 32, -1) != 0, "negative threads accepted in bs_fit");
+    check_true(bs_fit(idx, xb.data(), 32, 2) == 0, bs_last_error());
+    xb[0] = 1.5f;
+    check_true(bs_fit(idx, xb.data(), 32, 2) == 0, bs_last_error());
+
+    // Failing re-fit with NaN must fail cleanly AND keep previous index searchable!
+    std::vector<float> bad_xb = xb;
+    bad_xb[3] = std::numeric_limits<float>::quiet_NaN();
+    check_true(bs_fit(idx, bad_xb.data(), 32, 1) != 0, "NaN bs_fit accepted");
+
+    // Invalid search params.
+    check_true(bs_search(idx, xq.data(), 4, 0, 32, 0, "auto", 1, 1, ids.data(), dists.data()) != 0, "k=0 accepted");
+    check_true(bs_search(idx, xq.data(), 4, 5, 0, 0, "auto", 1, 1, ids.data(), dists.data()) != 0, "ef=0 accepted");
+    check_true(bs_search(idx, xq.data(), 4, 5, 32, 0, "bogus", 1, 1, ids.data(), dists.data()) != 0, "bad rerank accepted");
+    check_true(bs_search(idx, xq.data(), 4, 5, 32, 0, "auto", 1, -2, ids.data(), dists.data()) != 0, "threads<0 accepted");
+    check_true(bs_search(idx, nullptr, 0, 5, 32, 0, "auto", 1, 1, nullptr, nullptr) == 0, "nq=0 should succeed");
+
+    std::vector<float> bad_xq = xq;
+    bad_xq[1] = std::numeric_limits<float>::infinity();
+    check_true(bs_search(idx, bad_xq.data(), 4, 5, 32, 0, "auto", 1, 1, ids.data(), dists.data()) != 0,
+               "Inf query accepted");
+
+    // Double drop_raw is idempotent.
+    check_true(bs_drop_raw(idx) == 0, bs_last_error());
+    check_true(bs_drop_raw(idx) == 0, bs_last_error());
+
+    // Save, then test bs_load with mismatched optional_n / null-pair violations.
+    const std::string p = "/tmp/bitstrata_v42_lifecycle.bstr";
+    check_true(bs_save(idx, p.c_str()) == 0, bs_last_error());
+    check_true(bs_load(idx, p.c_str(), xb.data(), 0) != 0, "optional_xb with n=0 accepted");
+    check_true(bs_load(idx, p.c_str(), nullptr, 32) != 0, "null optional_xb with n=32 accepted");
+    check_true(bs_load(idx, p.c_str(), xb.data(), 16) != 0, "mismatched optional_n accepted");
+    check_true(bs_search(idx, xq.data(), 4, 5, 32, 0, "auto", 1, 2, ids.data(), dists.data()) == 0,
+               "search after double drop_raw failed");
+    std::remove(p.c_str());
+
+    bs_destroy(idx);
+    std::cout << "  PASS (all hostile C-ABI lifecycle & boundary abuse cases cleanly rejected)\n";
+}
+
 int main() {
-    std::cout << "=== BitStrata v4.1 (v1.1.0) Verification Suite ===\n";
+    std::cout << "=== BitStrata v4.2 (v1.1.1) Verification Suite ===\n";
     test_fht_kac_orthogonality();
     test_kernel_bit_exactness();
     test_ex3_packing_and_msb_consistency();
@@ -1248,11 +1717,16 @@ int main() {
     test_nested8_rerank_and_determinism();
     test_pipnn_determinism_and_bstrv400_compat();
     test_streaming_pipnn_and_c_api();
+    test_degenerate_data_stress();
+    test_weird_dims_and_tiny_graphs();
+    test_corrupt_bstr_fuzzing();
+    test_l1_visited_wraparound_and_high_ef();
+    test_c_api_hostile_lifecycle_abuse();
 
     if (g_failures > 0) {
         std::cerr << "\nFAILED with " << g_failures << " failure(s).\n";
         return 1;
     }
-    std::cout << "\nALL 19 VERIFICATION SUITES PASSED (0 failures).\n";
+    std::cout << "\nALL 24 VERIFICATION SUITES PASSED (0 failures).\n";
     return 0;
 }

@@ -366,13 +366,29 @@ public:
 
     double build(const float* base_f32, size_t num_vectors, size_t dim,
                  const HubGraphConfig& cfg_in = HubGraphConfig{}) {
-        if (num_vectors == 0 || dim == 0) {
-            throw std::invalid_argument("HubGraphIndex::build requires num_vectors > 0 and dim > 0");
+        if (base_f32 == nullptr || num_vectors == 0 || dim == 0) {
+            throw std::invalid_argument("HubGraphIndex::build requires non-null data, num_vectors > 0, and dim > 0");
+        }
+        if (num_vectors > static_cast<size_t>(0x7FFFFFFFU)) {
+            throw std::invalid_argument("HubGraphIndex::build exceeds max 31-bit vector count");
+        }
+        if (dim > (1ULL << 20)) {
+            throw std::invalid_argument("HubGraphIndex::build exceeds max supported dimension");
+        }
+        if (num_vectors > static_cast<size_t>(-1) / dim) {
+            throw std::overflow_error("HubGraphIndex::build input size overflow");
+        }
+        const size_t total_floats = num_vectors * dim;
+        for (size_t i = 0; i < total_floats; ++i) {
+            if (!std::isfinite(base_f32[i])) {
+                throw std::invalid_argument("HubGraphIndex::build rejected NaN/Inf input value");
+            }
         }
         const auto t_start = std::chrono::steady_clock::now();
         cfg_ = cfg_in;
         num_vectors_ = num_vectors;
         dim_ = dim;
+        loaded_format_version_ = kFormatVersionV400;
 
         // Step 1: Encode all vectors into Plane-0 + 64B-aligned u4_nibbles (+ optional Nested8 residual).
         RaBitQParams qp;
@@ -569,92 +585,197 @@ public:
         }
     }
 
-    // Load seamlessly from either BSTRv400 or legacy BSTRv310 indexes.
+    // Load seamlessly from either BSTRv400 or legacy BSTRv310 indexes with strict untrusted-file
+    // validation and strong exception safety (parse into temp before committing).
     void load_index(const std::string& path) {
         std::ifstream is(path, std::ios::binary);
         if (!is) {
             throw std::runtime_error("Failed to open index file for reading: " + path);
         }
+        is.seekg(0, std::ios::end);
+        const std::streamoff end_pos = is.tellg();
+        if (end_pos < static_cast<std::streamoff>(8)) {
+            throw std::runtime_error("Truncated or invalid BitStrata index file size: " + path);
+        }
+        const uint64_t file_size = static_cast<uint64_t>(end_pos);
+        is.seekg(0, std::ios::beg);
+
+        auto rem_bytes = [&]() -> uint64_t {
+            const std::streamoff cur = is.tellg();
+            if (cur < 0 || static_cast<uint64_t>(cur) > file_size) {
+                return 0;
+            }
+            return file_size - static_cast<uint64_t>(cur);
+        };
+
         char magic[8] = {};
         if (!is.read(magic, sizeof(magic))) {
             throw std::runtime_error("Truncated BitStrata index magic: " + path);
         }
+
+        HubGraphIndex tmp;
         if (std::memcmp(magic, kMagicV400, sizeof(kMagicV400)) == 0) {
             uint32_t hdr_u32[10] = {};
             uint64_t hdr_u64[2] = {};
-            if (!is.read(reinterpret_cast<char*>(hdr_u32), sizeof(hdr_u32)) ||
+            const uint64_t hdr_need = sizeof(hdr_u32) + sizeof(hdr_u64) + sizeof(tmp.cfg_) + sizeof(tmp.build_seconds_);
+            if (rem_bytes() < hdr_need ||
+                !is.read(reinterpret_cast<char*>(hdr_u32), sizeof(hdr_u32)) ||
                 !is.read(reinterpret_cast<char*>(hdr_u64), sizeof(hdr_u64)) ||
-                !is.read(reinterpret_cast<char*>(&cfg_), sizeof(cfg_)) ||
-                !is.read(reinterpret_cast<char*>(&build_seconds_), sizeof(build_seconds_))) {
+                !is.read(reinterpret_cast<char*>(&tmp.cfg_), sizeof(tmp.cfg_)) ||
+                !is.read(reinterpret_cast<char*>(&tmp.build_seconds_), sizeof(tmp.build_seconds_))) {
                 throw std::runtime_error("Truncated BitStrata v4.0 index header: " + path);
             }
             if (hdr_u32[0] != kFormatVersionV400) {
                 throw std::runtime_error("Unsupported BitStrata v4.0 index version");
             }
-            dim_ = static_cast<size_t>(hdr_u32[1]);
-            ep_ = hdr_u32[3];
-            hub_kernel_ = static_cast<KernelKind>(hdr_u32[4]);
-            effective_R_ = hdr_u32[5];
-            d_prefix_ = static_cast<size_t>(hdr_u32[6]);
+            if (hdr_u32[1] == 0 || hdr_u32[1] > (1U << 20)) {
+                throw std::runtime_error("Corrupt BitStrata v4.0 index dimension");
+            }
+            if (hdr_u64[0] == 0 || hdr_u64[0] > static_cast<uint64_t>(0x7FFFFFFFU)) {
+                throw std::runtime_error("Corrupt BitStrata v4.0 index vector count");
+            }
+            if (hdr_u64[1] > hdr_u64[0]) {
+                throw std::runtime_error("Corrupt BitStrata v4.0 index hub_count > num_vectors");
+            }
+            if (hdr_u32[3] >= hdr_u64[0]) {
+                throw std::runtime_error("Corrupt BitStrata v4.0 medoid out of bounds");
+            }
+            if (hdr_u32[4] > static_cast<uint32_t>(KernelKind::Auto)) {
+                throw std::runtime_error("Corrupt BitStrata v4.0 kernel kind");
+            }
+            if (hdr_u32[5] == 0 || hdr_u32[5] > 64U) {
+                throw std::runtime_error("Corrupt BitStrata v4.0 degree out of bounds");
+            }
+            if (hdr_u32[2] != static_cast<uint32_t>(compute_d_pad(hdr_u32[1]))) {
+                throw std::runtime_error("Corrupt BitStrata v4.0 d_pad mismatch");
+            }
+            tmp.dim_ = static_cast<size_t>(hdr_u32[1]);
+            tmp.ep_ = hdr_u32[3];
+            tmp.hub_kernel_ = static_cast<KernelKind>(hdr_u32[4]);
+            tmp.effective_R_ = hdr_u32[5];
+            tmp.d_prefix_ = static_cast<size_t>(hdr_u32[6]);
             const bool has_nested8 = (hdr_u32[7] != 0U);
-            hub_uses_turboslice_ = (hdr_u32[9] != 0U);
-            num_vectors_ = static_cast<size_t>(hdr_u64[0]);
-            num_hubs_ = static_cast<size_t>(hdr_u64[1]);
+            tmp.hub_uses_turboslice_ = (hdr_u32[9] != 0U);
+            tmp.num_vectors_ = static_cast<size_t>(hdr_u64[0]);
+            tmp.num_hubs_ = static_cast<size_t>(hdr_u64[1]);
 
-            codec_.read_binary_v4(is, has_nested8);
-            csr_.read_binary(is);
-            hub_slot_.read_binary(is);
-            hub_meta_.read_binary(is);
-            hub_fastscan_.read_binary(is);
-            hub_words_.read_binary(is);
-            loaded_format_version_ = kFormatVersionV400;
+            tmp.codec_.read_binary_v4(is, has_nested8, rem_bytes());
+            if (tmp.codec_.num_vectors() != tmp.num_vectors_ || tmp.codec_.dim() != tmp.dim_) {
+                throw std::runtime_error("Corrupt BitStrata v4.0 codec geometry mismatch");
+            }
+            tmp.csr_.read_binary(is, rem_bytes(), tmp.num_vectors_);
+            tmp.hub_slot_.read_binary(is, rem_bytes());
+            tmp.hub_meta_.read_binary(is, rem_bytes());
+            tmp.hub_fastscan_.read_binary(is, rem_bytes());
+            tmp.hub_words_.read_binary(is, rem_bytes());
+            tmp.loaded_format_version_ = kFormatVersionV400;
         } else if (std::memcmp(magic, kMagicV310, sizeof(kMagicV310)) == 0) {
             uint32_t hdr_u32[5] = {};
             uint64_t hdr_u64[2] = {};
             LegacyHubGraphConfigV31 legacy_cfg{};
-            if (!is.read(reinterpret_cast<char*>(hdr_u32), sizeof(hdr_u32)) ||
+            const uint64_t hdr_need = sizeof(hdr_u32) + sizeof(hdr_u64) + sizeof(legacy_cfg) + sizeof(tmp.build_seconds_);
+            if (rem_bytes() < hdr_need ||
+                !is.read(reinterpret_cast<char*>(hdr_u32), sizeof(hdr_u32)) ||
                 !is.read(reinterpret_cast<char*>(hdr_u64), sizeof(hdr_u64)) ||
                 !is.read(reinterpret_cast<char*>(&legacy_cfg), sizeof(legacy_cfg)) ||
-                !is.read(reinterpret_cast<char*>(&build_seconds_), sizeof(build_seconds_))) {
+                !is.read(reinterpret_cast<char*>(&tmp.build_seconds_), sizeof(tmp.build_seconds_))) {
                 throw std::runtime_error("Truncated BitStrata v3.1 index header: " + path);
             }
             if (hdr_u32[0] != kFormatVersionV310) {
                 throw std::runtime_error("Unsupported BitStrata v3.1 index version");
             }
-            dim_ = static_cast<size_t>(hdr_u32[1]);
-            ep_ = hdr_u32[3];
-            hub_kernel_ = static_cast<KernelKind>(hdr_u32[4]);
-            num_vectors_ = static_cast<size_t>(hdr_u64[0]);
-            num_hubs_ = static_cast<size_t>(hdr_u64[1]);
-            effective_R_ = legacy_cfg.R;
+            if (hdr_u32[1] == 0 || hdr_u32[1] > (1U << 20)) {
+                throw std::runtime_error("Corrupt BitStrata v3.1 index dimension");
+            }
+            if (hdr_u64[0] == 0 || hdr_u64[0] > static_cast<uint64_t>(0x7FFFFFFFU)) {
+                throw std::runtime_error("Corrupt BitStrata v3.1 index vector count");
+            }
+            if (hdr_u64[1] > hdr_u64[0]) {
+                throw std::runtime_error("Corrupt BitStrata v3.1 index hub_count > num_vectors");
+            }
+            if (hdr_u32[3] >= hdr_u64[0]) {
+                throw std::runtime_error("Corrupt BitStrata v3.1 medoid out of bounds");
+            }
+            if (hdr_u32[4] > static_cast<uint32_t>(KernelKind::Auto)) {
+                throw std::runtime_error("Corrupt BitStrata v3.1 kernel kind");
+            }
+            if (hdr_u32[2] != static_cast<uint32_t>(compute_d_pad(hdr_u32[1]))) {
+                throw std::runtime_error("Corrupt BitStrata v3.1 d_pad mismatch");
+            }
+            tmp.dim_ = static_cast<size_t>(hdr_u32[1]);
+            tmp.ep_ = hdr_u32[3];
+            tmp.hub_kernel_ = static_cast<KernelKind>(hdr_u32[4]);
+            tmp.num_vectors_ = static_cast<size_t>(hdr_u64[0]);
+            tmp.num_hubs_ = static_cast<size_t>(hdr_u64[1]);
+            tmp.effective_R_ = legacy_cfg.R;
 
-            cfg_.R = legacy_cfg.R;
-            cfg_.L_build = legacy_cfg.L_build;
-            cfg_.alpha_pass1 = legacy_cfg.alpha_pass1;
-            cfg_.alpha_pass2 = legacy_cfg.alpha_pass2;
-            cfg_.hub_ratio = legacy_cfg.hub_ratio;
-            cfg_.seed = legacy_cfg.seed;
-            cfg_.build_threads = legacy_cfg.build_threads;
-            cfg_.use_optimal_clipping = legacy_cfg.use_optimal_clipping;
-            cfg_.eps_data = legacy_cfg.eps_data;
-            cfg_.eps_query = legacy_cfg.eps_query;
-            cfg_.quant_seed = legacy_cfg.quant_seed;
-            cfg_.builder = BuilderKind::Vamana;
-            cfg_.build_nested8 = false;
-            cfg_.polish_l = 0;
+            tmp.cfg_.R = legacy_cfg.R;
+            tmp.cfg_.L_build = legacy_cfg.L_build;
+            tmp.cfg_.alpha_pass1 = legacy_cfg.alpha_pass1;
+            tmp.cfg_.alpha_pass2 = legacy_cfg.alpha_pass2;
+            tmp.cfg_.hub_ratio = legacy_cfg.hub_ratio;
+            tmp.cfg_.seed = legacy_cfg.seed;
+            tmp.cfg_.build_threads = legacy_cfg.build_threads;
+            tmp.cfg_.use_optimal_clipping = legacy_cfg.use_optimal_clipping;
+            tmp.cfg_.eps_data = legacy_cfg.eps_data;
+            tmp.cfg_.eps_query = legacy_cfg.eps_query;
+            tmp.cfg_.quant_seed = legacy_cfg.quant_seed;
+            tmp.cfg_.builder = BuilderKind::Vamana;
+            tmp.cfg_.build_nested8 = false;
+            tmp.cfg_.polish_l = 0;
 
-            codec_.read_binary(is);
-            csr_.read_binary(is);
-            hub_slot_.read_binary(is);
-            hub_meta_.read_binary(is);
-            hub_fastscan_.read_binary(is);
-            hub_words_.read_binary(is);
-            d_prefix_ = (codec_.d_pad() >= 512) ? std::min<size_t>(kTurboSlicePrefixDims, codec_.d_pad()) : 0U;
-            hub_uses_turboslice_ = hub_words_.empty() && hub_fastscan_.empty() && (codec_.d_pad() >= 512);
-            loaded_format_version_ = kFormatVersionV310;
+            tmp.codec_.read_binary(is, rem_bytes());
+            if (tmp.codec_.num_vectors() != tmp.num_vectors_ || tmp.codec_.dim() != tmp.dim_) {
+                throw std::runtime_error("Corrupt BitStrata v3.1 codec geometry mismatch");
+            }
+            tmp.csr_.read_binary(is, rem_bytes(), tmp.num_vectors_);
+            tmp.hub_slot_.read_binary(is, rem_bytes());
+            tmp.hub_meta_.read_binary(is, rem_bytes());
+            tmp.hub_fastscan_.read_binary(is, rem_bytes());
+            tmp.hub_words_.read_binary(is, rem_bytes());
+            tmp.d_prefix_ = (tmp.codec_.d_pad() >= 512)
+                                ? std::min<size_t>(kTurboSlicePrefixDims, tmp.codec_.d_pad())
+                                : 0U;
+            tmp.hub_uses_turboslice_ = tmp.hub_words_.empty() && tmp.hub_fastscan_.empty() &&
+                                       (tmp.codec_.d_pad() >= 512);
+            tmp.loaded_format_version_ = kFormatVersionV310;
         } else {
             throw std::runtime_error("Invalid BitStrata index magic (expected BSTRv400 or BSTRv310): " + path);
         }
+
+        // Strict hub metadata & slot bounds verification (zero hot-loop cost).
+        if (tmp.hub_slot_.size() != tmp.num_vectors_) {
+            throw std::runtime_error("Corrupt BitStrata hub_slot size mismatch");
+        }
+        if (tmp.hub_meta_.size() != tmp.num_hubs_) {
+            throw std::runtime_error("Corrupt BitStrata hub_meta size mismatch");
+        }
+        for (size_t u = 0; u < tmp.num_vectors_; ++u) {
+            const int32_t slot = tmp.hub_slot_[u];
+            if (slot < -1 || (slot >= 0 && static_cast<size_t>(slot) >= tmp.num_hubs_)) {
+                throw std::runtime_error("Corrupt BitStrata hub_slot entry out of bounds");
+            }
+        }
+        if (!tmp.hub_fastscan_.empty() &&
+            tmp.hub_fastscan_.size() != tmp.num_hubs_ * tmp.codec_.num_groups4() * 16) {
+            throw std::runtime_error("Corrupt BitStrata hub_fastscan size mismatch");
+        }
+        if (!tmp.hub_words_.empty() &&
+            tmp.hub_words_.size() != tmp.num_hubs_ * 32 * tmp.codec_.num_words()) {
+            throw std::runtime_error("Corrupt BitStrata hub_words size mismatch");
+        }
+        for (size_t h = 0; h < tmp.num_hubs_; ++h) {
+            const HubMetaBlock& hm = tmp.hub_meta_[h];
+            if (hm.valid_deg > 32U) {
+                throw std::runtime_error("Corrupt BitStrata hub valid_deg > 32");
+            }
+            for (uint32_t lane = 0; lane < static_cast<uint32_t>(hm.valid_deg); ++lane) {
+                if (static_cast<size_t>(hm.neighbor_ids[lane]) >= tmp.num_vectors_) {
+                    throw std::runtime_error("Corrupt BitStrata hub neighbor ID out of bounds");
+                }
+            }
+        }
+        *this = std::move(tmp);
     }
 
     // Legacy v3.1 writer helper used in tests to prove strict BSTRv310 backward compatibility.
@@ -1867,6 +1988,10 @@ private:
                          uint32_t L_build, float alpha,
                          uint32_t n_threads, size_t d_pad) {
         const uint32_t R = effective_R_;
+        if (L_build == 0U) {
+            L_build = std::min<uint32_t>(
+                static_cast<uint32_t>(num_vectors_), std::max<uint32_t>(1U, R));
+        }
         const size_t batch_size = 256;
 
         for (size_t b_start = 0; b_start < num_vectors_; b_start += batch_size) {

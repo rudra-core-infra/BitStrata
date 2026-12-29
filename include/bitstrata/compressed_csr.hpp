@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <limits>
+#include <stdexcept>
 #include <vector>
 
 #include "aligned_alloc.hpp"
@@ -115,18 +118,100 @@ public:
     }
 
     template <typename IStream>
-    void read_binary(IStream& is) {
+    void read_binary(IStream& is, uint64_t remaining_bytes = UINT64_MAX,
+                     size_t expected_nodes = 0) {
         uint64_t hdr[4] = {0, 0, 0, 0};
-        if (!is.read(reinterpret_cast<char*>(hdr), sizeof(hdr))) {
+        if (remaining_bytes < sizeof(hdr) ||
+            !is.read(reinterpret_cast<char*>(hdr), sizeof(hdr))) {
             throw std::runtime_error("Truncated CompressedCSR header");
+        }
+        if (expected_nodes > 0 && hdr[0] != static_cast<uint64_t>(expected_nodes)) {
+            throw std::runtime_error("Corrupt CompressedCSR node count mismatch");
+        }
+        if (hdr[0] > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+            throw std::runtime_error("Corrupt CompressedCSR node count exceeds uint32_t");
         }
         num_nodes_ = static_cast<size_t>(hdr[0]);
         raw_adj_bytes_ = static_cast<size_t>(hdr[1]);
         compressed_adj_bytes_ = static_cast<size_t>(hdr[2]);
         meta_bytes_ = static_cast<size_t>(hdr[3]);
-        offsets_.read_binary(is);
-        degrees_.read_binary(is);
-        arena_.read_binary(is);
+
+        uint64_t rem = remaining_bytes - sizeof(hdr);
+        offsets_.read_binary(is, rem);
+        if (offsets_.size() != num_nodes_ + 1) {
+            throw std::runtime_error("Corrupt CompressedCSR offsets size");
+        }
+        const uint64_t off_bytes = sizeof(uint64_t) + static_cast<uint64_t>(offsets_.size()) * sizeof(uint64_t);
+        rem = (rem >= off_bytes) ? (rem - off_bytes) : 0;
+
+        degrees_.read_binary(is, rem);
+        if (degrees_.size() != num_nodes_) {
+            throw std::runtime_error("Corrupt CompressedCSR degrees size");
+        }
+        const uint64_t deg_bytes = sizeof(uint64_t) + static_cast<uint64_t>(degrees_.size());
+        rem = (rem >= deg_bytes) ? (rem - deg_bytes) : 0;
+
+        arena_.read_binary(is, rem);
+        if (compressed_adj_bytes_ != arena_.size()) {
+            throw std::runtime_error("Corrupt CompressedCSR compressed_adj_bytes mismatch");
+        }
+
+        // Strict untrusted-file verification of CSR offsets, LEB128 varints, and neighbor IDs.
+        // Zero overhead in hot decode_neighbors() loop!
+        const uint64_t arena_sz = static_cast<uint64_t>(arena_.size());
+        if (offsets_[0] != 0 || offsets_[num_nodes_] > arena_sz) {
+            throw std::runtime_error("Corrupt CompressedCSR offset bounds");
+        }
+        for (size_t u = 0; u < num_nodes_; ++u) {
+            const uint64_t start = offsets_[u];
+            const uint64_t end = offsets_[u + 1];
+            if (end < start || end > arena_sz) {
+                throw std::runtime_error("Corrupt CompressedCSR non-monotonic offset");
+            }
+            const uint32_t deg = static_cast<uint32_t>(degrees_[u]);
+            if (deg == 0) {
+                if (end != start) {
+                    throw std::runtime_error("Corrupt CompressedCSR unexpected bytes for zero-degree node");
+                }
+                continue;
+            }
+            if (deg > 64U) {
+                throw std::runtime_error("Corrupt CompressedCSR node degree exceeds 64");
+            }
+            uint64_t pos = start;
+            uint32_t prev = 0;
+            for (uint32_t j = 0; j < deg; ++j) {
+                uint32_t delta = 0;
+                uint32_t shift = 0;
+                bool terminated = false;
+                while (pos < end) {
+                    const uint8_t byte_val = arena_[static_cast<size_t>(pos++)];
+                    if (shift > 28U || (shift == 28U && (byte_val & 0x70U) != 0U)) {
+                        throw std::runtime_error("Corrupt CompressedCSR LEB128 varint overflow");
+                    }
+                    delta |= static_cast<uint32_t>(byte_val & 0x7FU) << shift;
+                    if ((byte_val & 0x80U) == 0U) {
+                        terminated = true;
+                        break;
+                    }
+                    shift += 7U;
+                }
+                if (!terminated) {
+                    throw std::runtime_error("Corrupt CompressedCSR truncated LEB128 varint");
+                }
+                if (j > 0 && delta > (std::numeric_limits<uint32_t>::max() - prev)) {
+                    throw std::runtime_error("Corrupt CompressedCSR neighbor ID overflow");
+                }
+                const uint32_t nid = (j == 0) ? delta : (prev + delta);
+                if (static_cast<size_t>(nid) >= num_nodes_) {
+                    throw std::runtime_error("Corrupt CompressedCSR out-of-range neighbor ID");
+                }
+                prev = nid;
+            }
+            if (pos != end) {
+                throw std::runtime_error("Corrupt CompressedCSR trailing bytes in adjacency list");
+            }
+        }
     }
 
 private:

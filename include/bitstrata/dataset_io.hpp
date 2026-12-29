@@ -41,16 +41,26 @@ inline VectorSetF32 load_fvecs(const std::string& path, size_t max_vectors = 0) 
         throw std::runtime_error("Invalid dimension header in fvecs file: " + path);
     }
     const size_t dim = static_cast<size_t>(dim_i32);
+    if (dim > (static_cast<size_t>(-1) - sizeof(int32_t)) / sizeof(float)) {
+        throw std::runtime_error("Overflowing dimension header in fvecs file: " + path);
+    }
     const size_t record_bytes = sizeof(int32_t) + dim * sizeof(float);
 
     ifs.seekg(0, std::ios::end);
-    const auto file_size = static_cast<size_t>(ifs.tellg());
+    const std::streamoff end_pos = ifs.tellg();
+    if (end_pos <= 0) {
+        throw std::runtime_error("Failed to determine valid file size for fvecs: " + path);
+    }
+    const auto file_size = static_cast<size_t>(end_pos);
     if (file_size % record_bytes != 0) {
         throw std::runtime_error("Corrupt fvecs file size (not multiple of record bytes): " + path);
     }
     size_t count = file_size / record_bytes;
     if (max_vectors > 0 && max_vectors < count) {
         count = max_vectors;
+    }
+    if (count > static_cast<size_t>(-1) / dim) {
+        throw std::runtime_error("Vector count overflow in fvecs file: " + path);
     }
 
     VectorSetF32 out;
@@ -84,16 +94,26 @@ inline GroundTruthI32 load_ivecs(const std::string& path, size_t max_queries = 0
         throw std::runtime_error("Invalid k header in ivecs file: " + path);
     }
     const size_t k = static_cast<size_t>(k_i32);
+    if (k > (static_cast<size_t>(-1) - sizeof(int32_t)) / sizeof(int32_t)) {
+        throw std::runtime_error("Overflowing k header in ivecs file: " + path);
+    }
     const size_t record_bytes = sizeof(int32_t) + k * sizeof(int32_t);
 
     ifs.seekg(0, std::ios::end);
-    const auto file_size = static_cast<size_t>(ifs.tellg());
+    const std::streamoff end_pos = ifs.tellg();
+    if (end_pos <= 0) {
+        throw std::runtime_error("Failed to determine valid file size for ivecs: " + path);
+    }
+    const auto file_size = static_cast<size_t>(end_pos);
     if (file_size % record_bytes != 0) {
         throw std::runtime_error("Corrupt ivecs file size (not multiple of record bytes): " + path);
     }
     size_t count = file_size / record_bytes;
     if (max_queries > 0 && max_queries < count) {
         count = max_queries;
+    }
+    if (count > static_cast<size_t>(-1) / k) {
+        throw std::runtime_error("Query count overflow in ivecs file: " + path);
     }
 
     GroundTruthI32 out;

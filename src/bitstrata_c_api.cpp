@@ -1,8 +1,10 @@
 #include "bitstrata/c_api.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -27,6 +29,15 @@ thread_local std::string g_last_error;
 
 void set_error(const char* msg) {
     g_last_error = (msg != nullptr) ? msg : "unknown error";
+}
+
+bool check_all_finite(const float* data, size_t count) noexcept {
+    for (size_t i = 0; i < count; ++i) {
+        if (!std::isfinite(data[i])) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool parse_builder(const char* s, bitstrata::BuilderKind& out) {
@@ -95,8 +106,8 @@ extern "C" {
 bs_index_t* bs_create(int dim, int degree, const char* builder,
                       const char* prefilter, int bq, float slice_z) {
     try {
-        if (dim <= 0) {
-            set_error("dim must be > 0");
+        if (dim <= 0 || dim > (1 << 20)) {
+            set_error("dim must be in [1, 1048576]");
             return nullptr;
         }
         if (degree < 0 || degree > 64) {
@@ -105,6 +116,10 @@ bs_index_t* bs_create(int dim, int degree, const char* builder,
         }
         if (bq != 2 && bq != 4) {
             set_error("bq must be 2 or 4");
+            return nullptr;
+        }
+        if (!std::isfinite(slice_z) || slice_z < 0.0f) {
+            set_error("slice_z must be finite and >= 0");
             return nullptr;
         }
         bitstrata::BuilderKind bk = bitstrata::BuilderKind::PiPNN;
@@ -145,15 +160,39 @@ int bs_fit(bs_index_t* idx, const float* xb, uint64_t n, int threads) {
             set_error("invalid argument to bs_fit");
             return -1;
         }
+        if (threads < 0) {
+            set_error("threads must be >= 0");
+            return -1;
+        }
+        if (n > static_cast<uint64_t>(0x7FFFFFFFU)) {
+            set_error("n exceeds max supported 31-bit vector count");
+            return -1;
+        }
+        const size_t n_sz = static_cast<size_t>(n);
+        const size_t dim_sz = static_cast<size_t>(idx->dim);
+        if (n_sz > std::numeric_limits<size_t>::max() / dim_sz) {
+            set_error("n * dim overflows size_t in bs_fit");
+            return -1;
+        }
+        const size_t total_floats = n_sz * dim_sz;
+        if (!check_all_finite(xb, total_floats)) {
+            set_error("bs_fit rejected NaN/Inf input value");
+            return -1;
+        }
+
         bitstrata::HubGraphConfig hc;
         hc.R = static_cast<uint32_t>(idx->degree);
         hc.builder = idx->builder;
         hc.build_nested8 = true;
         hc.build_threads = resolve_threads(threads);
 
-        (void)idx->graph.build(xb, static_cast<size_t>(n), static_cast<size_t>(idx->dim), hc);
-        const size_t total_floats = static_cast<size_t>(n) * static_cast<size_t>(idx->dim);
-        idx->raw_fp32.assign(xb, xb + total_floats);
+        // Build into temporary state so a failing re-fit leaves previous state intact.
+        bitstrata::HubGraphIndex tmp_graph;
+        (void)tmp_graph.build(xb, n_sz, dim_sz, hc);
+        std::vector<float> tmp_raw(xb, xb + total_floats);
+
+        idx->graph = std::move(tmp_graph);
+        idx->raw_fp32 = std::move(tmp_raw);
         idx->fitted = true;
         g_last_error.clear();
         return 0;
@@ -175,12 +214,8 @@ int bs_search(const bs_index_t* idx, const float* xq, uint64_t nq,
             set_error("index is null or not fitted/loaded");
             return -1;
         }
-        if (nq == 0) {
-            g_last_error.clear();
-            return 0;
-        }
-        if (xq == nullptr || out_ids == nullptr || out_dists == nullptr) {
-            set_error("null pointer passed to bs_search");
+        if (threads < 0) {
+            set_error("threads must be >= 0");
             return -1;
         }
         if (k <= 0 || static_cast<size_t>(k) > bitstrata::GraphQueryWorkspace::kMaxK) {
@@ -200,6 +235,26 @@ int bs_search(const bs_index_t* idx, const float* xq, uint64_t nq,
             set_error("invalid rerank_mode (expected 'auto', 'fp32', 'nested8', or 'none')");
             return -1;
         }
+        if (nq == 0) {
+            g_last_error.clear();
+            return 0;
+        }
+        if (xq == nullptr || out_ids == nullptr || out_dists == nullptr) {
+            set_error("null pointer passed to bs_search");
+            return -1;
+        }
+        const size_t nq_sz = static_cast<size_t>(nq);
+        const size_t dim_sz = static_cast<size_t>(idx->dim);
+        const size_t k_sz = static_cast<size_t>(k);
+        if (nq_sz > std::numeric_limits<size_t>::max() / dim_sz ||
+            nq_sz > std::numeric_limits<size_t>::max() / k_sz) {
+            set_error("query buffer size overflows size_t in bs_search");
+            return -1;
+        }
+        if (!check_all_finite(xq, nq_sz * dim_sz)) {
+            set_error("bs_search rejected NaN/Inf query value");
+            return -1;
+        }
 
         bitstrata::GraphSearchConfig sc;
         sc.k = static_cast<uint32_t>(k);
@@ -216,9 +271,9 @@ int bs_search(const bs_index_t* idx, const float* xq, uint64_t nq,
         sc.threads = resolve_threads(threads);
 
         const float* raw_ptr = idx->raw_fp32.empty() ? nullptr : idx->raw_fp32.data();
-        const size_t total = static_cast<size_t>(nq) * static_cast<size_t>(k);
+        const size_t total = nq_sz * k_sz;
         std::vector<bitstrata::Candidate> cands(total);
-        idx->graph.search_batch_raw(xq, static_cast<size_t>(nq), sc, cands.data(), raw_ptr);
+        idx->graph.search_batch_raw(xq, nq_sz, sc, cands.data(), raw_ptr);
 
         for (size_t i = 0; i < total; ++i) {
             out_ids[i] = cands[i].id;
@@ -246,6 +301,9 @@ int bs_drop_raw(bs_index_t* idx) {
         return 0;
     } catch (const std::exception& e) {
         set_error(e.what());
+        return -1;
+    } catch (...) {
+        set_error("unexpected exception in bs_drop_raw");
         return -1;
     }
 }
@@ -275,19 +333,39 @@ int bs_load(bs_index_t* idx, const char* path,
             set_error("invalid argument to bs_load");
             return -1;
         }
-        idx->graph.load_index(path);
-        idx->dim = static_cast<int>(idx->graph.dim());
-        idx->degree = static_cast<int>(idx->graph.degree());
-        if (optional_xb != nullptr && optional_n > 0) {
-            if (static_cast<size_t>(optional_n) != idx->graph.num_vectors()) {
+        if ((optional_xb != nullptr && optional_n == 0) ||
+            (optional_xb == nullptr && optional_n > 0)) {
+            set_error("optional_xb and optional_n must both be provided or both be null/0");
+            return -1;
+        }
+
+        bitstrata::HubGraphIndex tmp_graph;
+        tmp_graph.load_index(path);
+
+        std::vector<float> tmp_raw;
+        if (optional_xb != nullptr) {
+            if (static_cast<size_t>(optional_n) != tmp_graph.num_vectors()) {
                 set_error("optional_n does not match loaded index vector count");
                 return -1;
             }
-            const size_t total_floats = static_cast<size_t>(optional_n) * static_cast<size_t>(idx->dim);
-            idx->raw_fp32.assign(optional_xb, optional_xb + total_floats);
-        } else {
-            std::vector<float>().swap(idx->raw_fp32);
+            const size_t n_sz = static_cast<size_t>(optional_n);
+            const size_t dim_sz = tmp_graph.dim();
+            if (n_sz > std::numeric_limits<size_t>::max() / dim_sz) {
+                set_error("optional_n * dim overflows size_t in bs_load");
+                return -1;
+            }
+            const size_t total_floats = n_sz * dim_sz;
+            if (!check_all_finite(optional_xb, total_floats)) {
+                set_error("bs_load rejected NaN/Inf value in optional_xb");
+                return -1;
+            }
+            tmp_raw.assign(optional_xb, optional_xb + total_floats);
         }
+
+        idx->graph = std::move(tmp_graph);
+        idx->dim = static_cast<int>(idx->graph.dim());
+        idx->degree = static_cast<int>(idx->graph.degree());
+        idx->raw_fp32 = std::move(tmp_raw);
         idx->fitted = true;
         g_last_error.clear();
         return 0;

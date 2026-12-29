@@ -12,7 +12,7 @@ endif
 
 HEADERS := $(wildcard include/bitstrata/*.hpp) include/bitstrata/c_api.h
 
-.PHONY: all portable asan scalar shared shared-portable test bench clean
+.PHONY: all portable asan tsan scalar shared shared-portable test bench clean
 
 all: $(BUILD_DIR)/test_bitstrata $(BUILD_DIR)/bench_bitstrata
 
@@ -38,6 +38,13 @@ asan:
 		-Wall -Wextra -Wpedantic -Wshadow -Werror -Iinclude -pthread \
 		tests/test_bitstrata.cpp src/bitstrata_c_api.cpp -o $(BUILD_DIR)/test_bitstrata_asan
 	ASAN_OPTIONS=detect_leaks=1 ./$(BUILD_DIR)/test_bitstrata_asan
+
+tsan:
+	@mkdir -p $(BUILD_DIR)
+	$(CXX) -std=c++20 -O1 -g -fsanitize=thread -fno-omit-frame-pointer \
+		-Wall -Wextra -Wpedantic -Wshadow -Werror -Iinclude -pthread \
+		tests/test_bitstrata.cpp src/bitstrata_c_api.cpp -o $(BUILD_DIR)/test_bitstrata_tsan
+	./$(BUILD_DIR)/test_bitstrata_tsan
 
 $(BUILD_DIR)/test_bitstrata: tests/test_bitstrata.cpp src/bitstrata_c_api.cpp $(HEADERS)
 	@mkdir -p $(BUILD_DIR)

@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 
 #include "aligned_alloc.hpp"
@@ -186,8 +187,8 @@ public:
                 norm_sq += static_cast<double>(r) * static_cast<double>(r);
             }
             const float norm_o = static_cast<float>(std::sqrt(norm_sq));
-            if (norm_o < 1e-12f) {
-                f_add_[id] = 0.0f;
+            if (!std::isfinite(norm_o) || norm_o < 1e-12f || !std::isfinite(norm_o * norm_o)) {
+                f_add_[id] = std::isfinite(norm_o) ? 0.0f : std::numeric_limits<float>::max();
                 f_rescale_[id] = 0.0f;
                 f_error_base_[id] = 0.0f;
                 f_rescale_ex_[id] = 0.0f;
@@ -229,7 +230,7 @@ public:
             f_rescale_[id] = -2.0f * norm_o / ip_1;
             const float rad = std::max(0.0f, 1.0f - ip_1 * ip_1);
             f_error_base_[id] = (2.0f * norm_o / ip_1) * (std::sqrt(rad) / denom_err);
-            popcnt_b_[id] = static_cast<uint16_t>(c_b);
+            popcnt_b_[id] = static_cast<uint16_t>(std::min<uint32_t>(c_b, 65535U));
 
             if (params_.build_fastscan_layout) {
                 uint8_t* blk_fs = plane0_fastscan_.data() + block * num_groups4_ * 16;
@@ -741,40 +742,117 @@ public:
     }
 
     template <typename IStream>
-    void read_binary(IStream& is) {
+    void read_binary(IStream& is, uint64_t remaining_bytes = UINT64_MAX) {
         uint64_t hdr[9] = {};
-        if (!is.read(reinterpret_cast<char*>(hdr), sizeof(hdr))) {
+        if (remaining_bytes < sizeof(hdr) ||
+            !is.read(reinterpret_cast<char*>(hdr), sizeof(hdr))) {
             throw std::runtime_error("Truncated RaBitQIndex header");
         }
-        dim_ = static_cast<size_t>(hdr[0]);
-        d_pad_ = static_cast<size_t>(hdr[1]);
-        num_vectors_ = static_cast<size_t>(hdr[2]);
-        n_pad_ = static_cast<size_t>(hdr[3]);
-        num_blocks_ = static_cast<size_t>(hdr[4]);
-        num_words_ = static_cast<size_t>(hdr[5]);
-        num_groups4_ = static_cast<size_t>(hdr[6]);
-        bytes_per_vec_ex_ = static_cast<size_t>(hdr[7]);
-        bytes_per_vec_nibbles_ = static_cast<size_t>(hdr[8]);
+        uint64_t rem = remaining_bytes - sizeof(hdr);
+
+        const uint64_t dim_u64 = hdr[0];
+        const uint64_t dpad_u64 = hdr[1];
+        const uint64_t n_u64 = hdr[2];
+        const uint64_t npad_u64 = hdr[3];
+        const uint64_t nblk_u64 = hdr[4];
+        const uint64_t nword_u64 = hdr[5];
+        const uint64_t ng4_u64 = hdr[6];
+        const uint64_t bpv_ex_u64 = hdr[7];
+        const uint64_t bpv_nib_u64 = hdr[8];
+
+        if (dim_u64 == 0 || dim_u64 > (1ULL << 20)) {
+            throw std::runtime_error("Corrupt RaBitQIndex dimension");
+        }
+        if (n_u64 == 0 || n_u64 > static_cast<uint64_t>(0x7FFFFFFFU)) {
+            throw std::runtime_error("Corrupt RaBitQIndex vector count");
+        }
+        const size_t expected_dpad = compute_d_pad(static_cast<size_t>(dim_u64));
+        const size_t expected_nblk = (static_cast<size_t>(n_u64) + kBlockSize - 1) / kBlockSize;
+        const size_t expected_npad = expected_nblk * kBlockSize;
+        if (dpad_u64 != static_cast<uint64_t>(expected_dpad) ||
+            nblk_u64 != static_cast<uint64_t>(expected_nblk) ||
+            npad_u64 != static_cast<uint64_t>(expected_npad) ||
+            nword_u64 != static_cast<uint64_t>(expected_dpad / 64) ||
+            ng4_u64 != static_cast<uint64_t>(expected_dpad / 4) ||
+            bpv_ex_u64 != static_cast<uint64_t>((expected_dpad / 8) * 3) ||
+            bpv_nib_u64 != static_cast<uint64_t>(expected_dpad / 2)) {
+            throw std::runtime_error("Corrupt RaBitQIndex derived geometry mismatch");
+        }
+
+        dim_ = static_cast<size_t>(dim_u64);
+        d_pad_ = expected_dpad;
+        num_vectors_ = static_cast<size_t>(n_u64);
+        n_pad_ = expected_npad;
+        num_blocks_ = expected_nblk;
+        num_words_ = expected_dpad / 64;
+        num_groups4_ = expected_dpad / 4;
+        bytes_per_vec_ex_ = (expected_dpad / 8) * 3;
+        bytes_per_vec_nibbles_ = expected_dpad / 2;
 
         uint64_t nz = 0;
-        if (!is.read(reinterpret_cast<char*>(&sum_ip4_), sizeof(sum_ip4_)) ||
+        const uint64_t params_need = sizeof(sum_ip4_) + sizeof(nz) + sizeof(params_);
+        if (rem < params_need ||
+            !is.read(reinterpret_cast<char*>(&sum_ip4_), sizeof(sum_ip4_)) ||
             !is.read(reinterpret_cast<char*>(&nz), sizeof(nz)) ||
             !is.read(reinterpret_cast<char*>(&params_), sizeof(params_))) {
             throw std::runtime_error("Truncated RaBitQIndex params");
         }
+        rem -= params_need;
         nonzero_count_ = static_cast<size_t>(nz);
         rotator_.init(dim_, params_.rot_seed);
 
-        centroid_.read_binary(is);
-        plane0_words_.read_binary(is);
-        plane0_fastscan_.read_binary(is);
-        plane1_ex3_.read_binary(is);
-        plane1_u4_nibbles_.read_binary(is);
-        f_add_.read_binary(is);
-        f_rescale_.read_binary(is);
-        f_error_base_.read_binary(is);
-        f_rescale_ex_.read_binary(is);
-        popcnt_b_.read_binary(is);
+        auto consume = [&](uint64_t bytes) {
+            rem = (rem >= bytes) ? (rem - bytes) : 0;
+        };
+
+        centroid_.read_binary(is, rem);
+        if (centroid_.size() != dim_) throw std::runtime_error("Corrupt RaBitQIndex centroid size");
+        consume(sizeof(uint64_t) + centroid_.size_bytes());
+
+        plane0_words_.read_binary(is, rem);
+        if (plane0_words_.size() != n_pad_ * num_words_) {
+            throw std::runtime_error("Corrupt RaBitQIndex plane0_words size");
+        }
+        consume(sizeof(uint64_t) + plane0_words_.size_bytes());
+
+        plane0_fastscan_.read_binary(is, rem);
+        if (!plane0_fastscan_.empty() &&
+            plane0_fastscan_.size() != num_blocks_ * num_groups4_ * 16) {
+            throw std::runtime_error("Corrupt RaBitQIndex plane0_fastscan size");
+        }
+        consume(sizeof(uint64_t) + plane0_fastscan_.size_bytes());
+
+        plane1_ex3_.read_binary(is, rem);
+        if (!plane1_ex3_.empty() && plane1_ex3_.size() != n_pad_ * bytes_per_vec_ex_) {
+            throw std::runtime_error("Corrupt RaBitQIndex plane1_ex3 size");
+        }
+        consume(sizeof(uint64_t) + plane1_ex3_.size_bytes());
+
+        plane1_u4_nibbles_.read_binary(is, rem);
+        if (plane1_u4_nibbles_.size() != n_pad_ * bytes_per_vec_nibbles_) {
+            throw std::runtime_error("Corrupt RaBitQIndex plane1_u4_nibbles size");
+        }
+        consume(sizeof(uint64_t) + plane1_u4_nibbles_.size_bytes());
+
+        f_add_.read_binary(is, rem);
+        if (f_add_.size() != n_pad_) throw std::runtime_error("Corrupt RaBitQIndex f_add size");
+        consume(sizeof(uint64_t) + f_add_.size_bytes());
+
+        f_rescale_.read_binary(is, rem);
+        if (f_rescale_.size() != n_pad_) throw std::runtime_error("Corrupt RaBitQIndex f_rescale size");
+        consume(sizeof(uint64_t) + f_rescale_.size_bytes());
+
+        f_error_base_.read_binary(is, rem);
+        if (f_error_base_.size() != n_pad_) throw std::runtime_error("Corrupt RaBitQIndex f_error_base size");
+        consume(sizeof(uint64_t) + f_error_base_.size_bytes());
+
+        f_rescale_ex_.read_binary(is, rem);
+        if (f_rescale_ex_.size() != n_pad_) throw std::runtime_error("Corrupt RaBitQIndex f_rescale_ex size");
+        consume(sizeof(uint64_t) + f_rescale_ex_.size_bytes());
+
+        popcnt_b_.read_binary(is, rem);
+        if (popcnt_b_.size() != n_pad_) throw std::runtime_error("Corrupt RaBitQIndex popcnt_b size");
+
         plane1_u4_residual_.reset();
         f_rescale_n8_.reset();
         has_nested8_ = false;
@@ -790,12 +868,28 @@ public:
     }
 
     template <typename IStream>
-    void read_binary_v4(IStream& is, bool has_nested8) {
-        read_binary(is);
+    void read_binary_v4(IStream& is, bool has_nested8, uint64_t remaining_bytes = UINT64_MAX) {
+        const auto pos0 = is.tellg();
+        read_binary(is, remaining_bytes);
         has_nested8_ = has_nested8;
         if (has_nested8_) {
-            plane1_u4_residual_.read_binary(is);
-            f_rescale_n8_.read_binary(is);
+            uint64_t rem = remaining_bytes;
+            const auto pos1 = is.tellg();
+            if (remaining_bytes != UINT64_MAX && pos0 >= 0 && pos1 >= pos0) {
+                const uint64_t used = static_cast<uint64_t>(pos1 - pos0);
+                rem = (remaining_bytes >= used) ? (remaining_bytes - used) : 0;
+            }
+            plane1_u4_residual_.read_binary(is, rem);
+            if (plane1_u4_residual_.size() != n_pad_ * bytes_per_vec_nibbles_) {
+                throw std::runtime_error("Corrupt RaBitQIndex plane1_u4_residual size");
+            }
+            const uint64_t rbytes = sizeof(uint64_t) + plane1_u4_residual_.size_bytes();
+            rem = (rem >= rbytes) ? (rem - rbytes) : 0;
+
+            f_rescale_n8_.read_binary(is, rem);
+            if (f_rescale_n8_.size() != n_pad_) {
+                throw std::runtime_error("Corrupt RaBitQIndex f_rescale_n8 size");
+            }
         }
     }
 

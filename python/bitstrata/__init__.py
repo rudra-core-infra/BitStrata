@@ -1,15 +1,16 @@
-"""Zero-binding-dependency ctypes + NumPy interface for BitStrata v4.1 (v1.1.0)."""
+"""Zero-binding-dependency ctypes + NumPy interface for BitStrata v4.2 (v1.1.1)."""
 
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 from pathlib import Path
 from typing import Optional, Tuple
 
 import numpy as np
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 __all__ = ["Index", "active_simd", "BitStrataError", "__version__"]
 
 
@@ -124,7 +125,7 @@ def active_simd() -> str:
 
 
 class Index:
-    """High-dimensional BitStrata v4.1 (Split-Bit Extended-RaBitQ + PiPNN) index."""
+    """High-dimensional BitStrata v4.2 (Split-Bit Extended-RaBitQ + PiPNN) index."""
 
     def __init__(
         self,
@@ -135,27 +136,32 @@ class Index:
         bq: int = 4,
         slice_z: float = 2.2,
     ) -> None:
-        self._lib = _get_lib()
+        self._lib: Optional[ctypes.CDLL] = None
+        self._handle: Optional[int] = None
         self.dim = int(dim)
-        handle = self._lib.bs_create(
-            int(dim),
+        if not math.isfinite(float(slice_z)) or float(slice_z) < 0.0:
+            raise ValueError("slice_z must be finite and >= 0")
+        lib = _get_lib()
+        self._lib = lib
+        handle = lib.bs_create(
+            self.dim,
             int(degree),
             builder.encode("utf-8"),
             prefilter.encode("utf-8"),
             int(bq),
-            ctypes.c_float(slice_z),
+            ctypes.c_float(float(slice_z)),
         )
         if not handle:
-            raise BitStrataError(f"bs_create failed: {_last_error(self._lib)}")
-        self._handle: Optional[int] = int(handle)
+            raise BitStrataError(f"bs_create failed: {_last_error(lib)}")
+        self._handle = int(handle)
 
     def _ptr(self) -> ctypes.c_void_p:
-        if self._handle is None:
+        if self._handle is None or self._lib is None:
             raise BitStrataError("Index has been closed")
         return ctypes.c_void_p(self._handle)
 
     def close(self) -> None:
-        if self._handle is not None:
+        if self._handle is not None and self._lib is not None:
             self._lib.bs_destroy(ctypes.c_void_p(self._handle))
             self._handle = None
 
@@ -172,20 +178,30 @@ class Index:
         self.close()
 
     def _validate_matrix(self, arr: np.ndarray, name: str) -> np.ndarray:
-        out = np.ascontiguousarray(arr, dtype=np.float32)
-        if out.ndim != 2 or out.shape[1] != self.dim:
-            raise ValueError(f"{name} must have shape (N, {self.dim}), got {out.shape}")
-        return out
+        if not isinstance(arr, np.ndarray):
+            raise TypeError(f"{name} must be a numpy.ndarray of dtype float32")
+        if arr.dtype != np.float32:
+            raise TypeError(f"{name} must have dtype float32, got {arr.dtype}")
+        if arr.ndim != 2 or arr.shape[1] != self.dim:
+            raise ValueError(f"{name} must have shape (N, {self.dim}), got {arr.shape}")
+        if not arr.flags["C_CONTIGUOUS"]:
+            return np.ascontiguousarray(arr, dtype=np.float32)
+        return arr
 
     def fit(self, xb: np.ndarray, threads: int = 0) -> "Index":
         xb_c = self._validate_matrix(xb, "xb")
         if xb_c.shape[0] == 0:
             raise ValueError("xb must contain at least one vector")
+        t_i = int(threads)
+        if t_i < 0:
+            raise ValueError("threads must be >= 0")
+        ptr = self._ptr()
+        assert self._lib is not None
         rc = self._lib.bs_fit(
-            self._ptr(),
+            ptr,
             xb_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
             ctypes.c_uint64(xb_c.shape[0]),
-            int(threads),
+            t_i,
         )
         if rc != 0:
             raise BitStrataError(f"bs_fit failed: {_last_error(self._lib)}")
@@ -204,20 +220,33 @@ class Index:
         xq_c = self._validate_matrix(xq, "xq")
         nq = int(xq_c.shape[0])
         k_i = int(k)
+        ef_i = int(ef)
+        rk_i = int(rerank_k)
+        t_i = int(threads)
+        if k_i <= 0 or k_i > 128:
+            raise ValueError(f"k must be in [1, 128], got {k_i}")
+        if ef_i <= 0:
+            raise ValueError(f"ef must be > 0, got {ef_i}")
+        if rk_i < 0:
+            raise ValueError(f"rerank_k must be >= 0, got {rk_i}")
+        if t_i < 0:
+            raise ValueError(f"threads must be >= 0, got {t_i}")
         out_ids = np.empty((nq, k_i), dtype=np.uint32)
         out_dists = np.empty((nq, k_i), dtype=np.float32)
+        ptr = self._ptr()
+        assert self._lib is not None
         if nq == 0:
             return out_ids, out_dists
         rc = self._lib.bs_search(
-            self._ptr(),
+            ptr,
             xq_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
             ctypes.c_uint64(nq),
             k_i,
-            int(ef),
-            int(rerank_k),
+            ef_i,
+            rk_i,
             rerank_mode.encode("utf-8"),
             1 if fixed_ef else 0,
-            int(threads),
+            t_i,
             out_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
             out_dists.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         )
@@ -226,12 +255,16 @@ class Index:
         return out_ids, out_dists
 
     def drop_raw(self) -> None:
-        rc = self._lib.bs_drop_raw(self._ptr())
+        ptr = self._ptr()
+        assert self._lib is not None
+        rc = self._lib.bs_drop_raw(ptr)
         if rc != 0:
             raise BitStrataError(f"bs_drop_raw failed: {_last_error(self._lib)}")
 
     def save(self, path: str | os.PathLike[str]) -> None:
-        rc = self._lib.bs_save(self._ptr(), os.fspath(path).encode("utf-8"))
+        ptr = self._ptr()
+        assert self._lib is not None
+        rc = self._lib.bs_save(ptr, os.fspath(path).encode("utf-8"))
         if rc != 0:
             raise BitStrataError(f"bs_save failed: {_last_error(self._lib)}")
 
@@ -240,6 +273,8 @@ class Index:
         path: str | os.PathLike[str],
         xb: Optional[np.ndarray] = None,
     ) -> "Index":
+        ptr = self._ptr()
+        assert self._lib is not None
         if xb is None:
             xb_ptr = ctypes.POINTER(ctypes.c_float)()
             xb_n = ctypes.c_uint64(0)
@@ -247,7 +282,7 @@ class Index:
             xb_c = self._validate_matrix(xb, "xb")
             xb_ptr = xb_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
             xb_n = ctypes.c_uint64(xb_c.shape[0])
-        rc = self._lib.bs_load(self._ptr(), os.fspath(path).encode("utf-8"), xb_ptr, xb_n)
+        rc = self._lib.bs_load(ptr, os.fspath(path).encode("utf-8"), xb_ptr, xb_n)
         if rc != 0:
             raise BitStrataError(f"bs_load failed: {_last_error(self._lib)}")
         return self

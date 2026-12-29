@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bitstrata"
-version = "1.1.0"
+version = "1.1.1"
 description = "Zero-dependency Split-Bit Progressive Extended-RaBitQ & PiPNN vector search engine"
 readme = "README.md"
 license = "AGPL-3.0-only"

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <new>
 #include <stdexcept>
 #include <type_traits>
@@ -14,7 +15,11 @@ namespace bitstrata {
 inline constexpr size_t kCacheLineBytes = 64;
 
 inline constexpr size_t round_up_alignment(size_t bytes, size_t alignment) noexcept {
-    return ((bytes + alignment - 1) / alignment) * alignment;
+    if (bytes == 0) {
+        return 0;
+    }
+    const size_t rem = bytes % alignment;
+    return rem == 0 ? bytes : (bytes + (alignment - rem));
 }
 
 template <typename T, size_t Alignment = kCacheLineBytes>
@@ -62,6 +67,9 @@ public:
         reset();
         if (count == 0) {
             return;
+        }
+        if (count > (static_cast<size_t>(-1) - Alignment) / sizeof(T)) {
+            throw std::overflow_error("AlignedBuffer allocation size overflow");
         }
         const size_t raw_bytes = count * sizeof(T);
         const size_t aligned_bytes = round_up_alignment(raw_bytes, Alignment);
@@ -117,15 +125,28 @@ public:
     }
 
     template <typename IStream>
-    void read_binary(IStream& is) {
+    void read_binary(IStream& is, uint64_t remaining_bytes = UINT64_MAX) {
         uint64_t count = 0;
-        if (!is.read(reinterpret_cast<char*>(&count), sizeof(uint64_t))) {
+        if (remaining_bytes < sizeof(uint64_t) ||
+            !is.read(reinterpret_cast<char*>(&count), sizeof(uint64_t))) {
             throw std::runtime_error("Truncated AlignedBuffer count header");
+        }
+        const uint64_t payload_limit = remaining_bytes - sizeof(uint64_t);
+        if (count > payload_limit / sizeof(T)) {
+            throw std::runtime_error("Corrupt AlignedBuffer count exceeds remaining file size");
+        }
+        if (count > static_cast<uint64_t>(static_cast<size_t>(-1) / sizeof(T))) {
+            throw std::runtime_error("Corrupt AlignedBuffer count overflows size_t");
+        }
+        const uint64_t payload_bytes = count * sizeof(T);
+        if (payload_bytes > static_cast<uint64_t>(std::numeric_limits<std::streamsize>::max())) {
+            throw std::runtime_error("Corrupt AlignedBuffer payload exceeds streamsize");
         }
         allocate(static_cast<size_t>(count));
         if (count > 0) {
             if (!is.read(reinterpret_cast<char*>(data_),
-                         static_cast<std::streamsize>(count * sizeof(T)))) {
+                         static_cast<std::streamsize>(payload_bytes))) {
+                reset();
                 throw std::runtime_error("Truncated AlignedBuffer payload");
             }
         }
