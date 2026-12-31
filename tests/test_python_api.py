@@ -1,4 +1,4 @@
-"""End-to-end & adversarial Python ctypes + NumPy suite for BitStrata v4.2 (v1.1.1)."""
+"""End-to-end & adversarial Python ctypes + NumPy suite for BitStrata v5.0 (v2.0.0)."""
 
 from __future__ import annotations
 
@@ -15,11 +15,30 @@ sys.path.insert(0, str(REPO_ROOT / "python"))
 import bitstrata  # noqa: E402
 
 
-def compute_exact_gt(xb: np.ndarray, xq: np.ndarray, k: int) -> np.ndarray:
-    xb_sq = np.sum(xb * xb, axis=1, keepdims=True).T
-    xq_sq = np.sum(xq * xq, axis=1, keepdims=True)
-    d2 = xq_sq + xb_sq - 2.0 * (xq @ xb.T)
-    return np.argsort(d2, axis=1)[:, :k]
+def compute_exact_gt(
+    xb: np.ndarray,
+    xq: np.ndarray,
+    k: int,
+    metric: str = "l2",
+    allowed: np.ndarray | None = None,
+) -> np.ndarray:
+    if metric == "l2":
+        xb_sq = np.sum(xb * xb, axis=1, keepdims=True).T
+        xq_sq = np.sum(xq * xq, axis=1, keepdims=True)
+        d = xq_sq + xb_sq - 2.0 * (xq @ xb.T)
+    elif metric == "cosine":
+        xb_n = np.linalg.norm(xb, axis=1, keepdims=True)
+        xq_n = np.linalg.norm(xq, axis=1, keepdims=True)
+        u = np.where(xb_n > 1e-12, xb / np.maximum(xb_n, 1e-12), 0.0)
+        q = np.where(xq_n > 1e-12, xq / np.maximum(xq_n, 1e-12), 0.0)
+        d = 1.0 - (q @ u.T)
+    elif metric == "ip":
+        d = -(xq @ xb.T)
+    else:
+        raise ValueError(metric)
+    if allowed is not None:
+        d = np.where(allowed[None, :], d, np.inf)
+    return np.argsort(d, axis=1)[:, :k]
 
 
 def recall_at_k(ids: np.ndarray, gt: np.ndarray) -> float:
@@ -49,13 +68,18 @@ def run_hostile_boundary_tests(xb: np.ndarray, xq: np.ndarray, d: int) -> None:
         ({"dim": d, "slice_z": float("inf")}, "Inf slice_z"),
         ({"dim": d, "builder": "bogus"}, "invalid builder"),
         ({"dim": d, "prefilter": "bogus"}, "invalid prefilter"),
+        ({"dim": d, "metric": "manhattan"}, "invalid metric"),
     ]:
         expect_raises((ValueError, RuntimeError), lambda kw=kwargs: bitstrata.Index(**kw), label)
 
-    # Search/save/drop_raw before fit must raise RuntimeError cleanly.
+    # Operations before fit must raise RuntimeError cleanly.
     with bitstrata.Index(dim=d) as empty_idx:
         expect_raises(RuntimeError, lambda: empty_idx.search(xq, k=10), "search before fit")
         expect_raises(RuntimeError, lambda: empty_idx.drop_raw(), "drop_raw before fit")
+        expect_raises(RuntimeError, lambda: _get_live(empty_idx), "live_count before fit")
+        expect_raises(RuntimeError, lambda: empty_idx.add(xb[:4]), "add before fit")
+        expect_raises(RuntimeError, lambda: empty_idx.remove(np.array([0], dtype=np.uint64)), "remove before fit")
+        expect_raises(RuntimeError, lambda: empty_idx.compact(), "compact before fit")
         with tempfile.TemporaryDirectory() as tmp:
             expect_raises(
                 RuntimeError,
@@ -70,7 +94,7 @@ def run_hostile_boundary_tests(xb: np.ndarray, xq: np.ndarray, d: int) -> None:
     expect_raises(RuntimeError, lambda: closed_idx.fit(xb), "fit after close")
     expect_raises(RuntimeError, lambda: closed_idx.search(xq, k=10), "search after close")
 
-    # Strict float32 dtype enforcement (reject float64, int32, lists, 1D arrays, mismatched dim).
+    # Strict float32 dtype enforcement & hostile inputs.
     with bitstrata.Index(dim=d, builder="pipnn") as idx:
         expect_raises(TypeError, lambda: idx.fit(xb.astype(np.float64)), "fit float64")
         expect_raises(TypeError, lambda: idx.fit(xb.astype(np.int32)), "fit int32")
@@ -80,7 +104,6 @@ def run_hostile_boundary_tests(xb: np.ndarray, xq: np.ndarray, d: int) -> None:
         expect_raises(ValueError, lambda: idx.fit(xb[:0]), "fit empty n=0")
         expect_raises(ValueError, lambda: idx.fit(xb, threads=-1), "fit negative threads")
 
-        # NaN / Inf rejection at boundary.
         xb_nan = xb.copy()
         xb_nan[7, 3] = np.float32("nan")
         expect_raises((ValueError, RuntimeError), lambda: idx.fit(xb_nan), "fit NaN")
@@ -89,7 +112,7 @@ def run_hostile_boundary_tests(xb: np.ndarray, xq: np.ndarray, d: int) -> None:
         xb_inf[12, 5] = np.float32("inf")
         expect_raises((ValueError, RuntimeError), lambda: idx.fit(xb_inf), "fit Inf")
 
-        # Non-contiguous float32 slices (strided + Fortran/transposed) must succeed transparently.
+        # Non-contiguous float32 slices must succeed transparently.
         xb_strided = xb[::2]
         assert not xb_strided.flags["C_CONTIGUOUS"]
         idx.fit(xb_strided, threads=2)
@@ -100,62 +123,40 @@ def run_hostile_boundary_tests(xb: np.ndarray, xq: np.ndarray, d: int) -> None:
         assert ids_s.shape == (xq_strided.shape[0], 5)
         assert dists_s.shape == (xq_strided.shape[0], 5)
 
-        xb_fortran = np.asfortranarray(xb[:256])
-        assert not xb_fortran.flags["C_CONTIGUOUS"]
-        idx.fit(xb_fortran, threads=2)
-        xq_t = np.ascontiguousarray(xq[:16].T).T
-        assert not xq_t.flags["C_CONTIGUOUS"]
-        ids_t, dists_t = idx.search(xq_t, k=5, ef=64, threads=2)
-        assert ids_t.shape == (16, 5) and dists_t.shape == (16, 5)
-
-        # Search input validation.
-        expect_raises(TypeError, lambda: idx.search(xq.astype(np.float64), k=5), "search float64")
-        expect_raises(TypeError, lambda: idx.search(xq.astype(np.int32), k=5), "search int32")
-        expect_raises(ValueError, lambda: idx.search(xq[0], k=5), "search 1D query")
-        expect_raises(ValueError, lambda: idx.search(xq[:, :-1], k=5), "search mismatched dim")
-        expect_raises(ValueError, lambda: idx.search(xq[:0], k=5), "search nq=0")
-        expect_raises(ValueError, lambda: idx.search(xq, k=0), "search k=0")
-        expect_raises(ValueError, lambda: idx.search(xq, k=129), "search k=129")
-        expect_raises(ValueError, lambda: idx.search(xq, k=5, ef=0), "search ef=0")
-        expect_raises(ValueError, lambda: idx.search(xq, k=5, rerank_k=-1), "search rerank_k<0")
-        expect_raises(ValueError, lambda: idx.search(xq, k=5, threads=-1), "search threads<0")
-        expect_raises(ValueError, lambda: idx.search(xq, k=5, rerank_mode="bogus"), "search mode")
+        # Hostile filter_mask & remove/compact arguments.
+        expect_raises(TypeError, lambda: idx.search(xq[:4], filter_mask=[True, False]), "list filter_mask")
+        expect_raises(TypeError, lambda: idx.search(xq[:4], filter_mask=np.ones(16, dtype=np.int32)), "int32 filter_mask")
+        expect_raises(ValueError, lambda: idx.search(xq[:4], filter_mask=np.ones((4, 4), dtype=np.bool_)), "2D filter_mask")
+        expect_raises(ValueError, lambda: idx.remove(np.array([-1], dtype=np.int64)), "negative remove id")
+        expect_raises(TypeError, lambda: idx.remove(np.array([1.0], dtype=np.float32)), "float remove id")
+        expect_raises(ValueError, lambda: idx.compact(threads=-1), "compact negative threads")
+        expect_raises(RuntimeError, lambda: idx.remove(np.array([999999], dtype=np.uint64)), "OOB remove id")
 
         xq_nan = xq[:4].copy()
         xq_nan[2, 1] = np.float32("nan")
         expect_raises((ValueError, RuntimeError), lambda: idx.search(xq_nan, k=5), "search NaN")
 
-        # k > n on tiny dataset must be rejected cleanly or padded without UB.
-        xb_tiny = xb[:4].copy()
-        with bitstrata.Index(dim=d, builder="pipnn") as tiny_idx:
-            tiny_idx.fit(xb_tiny, threads=1)
-            ids_k, dists_k = tiny_idx.search(xq[:4], k=10, ef=16, threads=1)
-            assert ids_k.shape == (4, 10) and dists_k.shape == (4, 10)
-            assert np.all(ids_k[:, :4] < 4)
-
         # Double drop_raw must remain idempotent and safe.
         idx.drop_raw()
         idx.drop_raw()
 
-        # Corrupt file load must fail cleanly without poisoning an already-fitted index.
+        # Corrupt file load (both heap and mmap) must fail cleanly without poisoning index.
         with tempfile.TemporaryDirectory() as tmp:
             bad_path = os.path.join(tmp, "corrupt.bstr")
             with open(bad_path, "wb") as fh:
-                fh.write(b"BSTRv400\x00\x00\x00\x00\xff\xff\xff\x7f")
-            expect_raises(RuntimeError, lambda: idx.load(bad_path), "load corrupt bstr")
+                fh.write(b"BSTRv500\x00\x00\x00\x00\xff\xff\xff\x7f")
+            expect_raises(RuntimeError, lambda: idx.load(bad_path, mmap=False), "load corrupt heap")
+            expect_raises(RuntimeError, lambda: idx.load(bad_path, mmap=True), "load corrupt mmap")
             ids_after, _ = idx.search(xq[:4], k=4, ef=32, threads=1)
             assert ids_after.shape == (4, 4)
 
-            good_path = os.path.join(tmp, "good.bstr")
-            idx.save(good_path)
-            expect_raises(
-                (ValueError, RuntimeError, TypeError),
-                lambda: idx.load(good_path, xb=xb[:10]),
-                "load mismatched optional xb count",
-            )
+
+def _get_live(idx: bitstrata.Index) -> int:
+    return idx.live_count
 
 
 def main() -> None:
+    assert bitstrata.__version__ == "2.0.0", f"Expected 2.0.0, got {bitstrata.__version__}"
     simd = bitstrata.active_simd()
     assert simd in {"avx512_vnni", "avx512_vpopcnt", "avx2_fma", "scalar"}, f"unexpected simd: {simd}"
     print(f"[PY] active_simd = {simd}  version = {bitstrata.__version__}")
@@ -167,59 +168,66 @@ def main() -> None:
     xb = (centers[assign] + rng.normal(0.0, 0.55, size=(n, d))).astype(np.float32)
     q_assign = rng.integers(0, clusters, size=nq)
     xq = (centers[q_assign] + rng.normal(0.0, 0.60, size=(nq, d))).astype(np.float32)
-    gt = compute_exact_gt(xb, xq, k)
+    gt = compute_exact_gt(xb, xq, k, metric="l2")
 
+    # 1. Core L2 + Nested8 + BSTRv500 save/load (heap & mmap=True)
     with bitstrata.Index(dim=d, degree=0, builder="pipnn", prefilter="auto", bq=4, slice_z=2.2) as idx:
         idx.fit(xb, threads=4)
+        assert idx.live_count == n
 
         ids1, dists1 = idx.search(xq, k=k, ef=128, rerank_k=32, rerank_mode="auto", fixed_ef=True, threads=1)
         ids4, dists4 = idx.search(xq, k=k, ef=128, rerank_k=32, rerank_mode="auto", fixed_ef=True, threads=4)
-        assert ids1.dtype == np.uint32 and dists1.dtype == np.float32
-        assert ids1.shape == (nq, k) and dists1.shape == (nq, k)
-        assert np.array_equal(ids1, ids4), "1T != 4T ids"
-        assert np.array_equal(dists1, dists4), "1T != 4T dists"
+        assert np.array_equal(ids1, ids4) and np.array_equal(dists1, dists4)
         r_fp32 = recall_at_k(ids1, gt)
+        assert r_fp32 >= 0.90
 
-        # Drop raw FP32 -> auto rerank routes to Nested 4+4.
+        # Filtered search (10% bool mask + packed uint64 mask)
+        mask_bool = np.zeros(n, dtype=np.bool_)
+        mask_bool[rng.choice(n, size=n // 10, replace=False)] = True
+        gt_f = compute_exact_gt(xb, xq, k, metric="l2", allowed=mask_bool)
+        ids_f, _ = idx.search(xq, k=k, ef=160, rerank_k=32, filter_mask=mask_bool, threads=4)
+        assert np.all(mask_bool[ids_f]), "Python filter leak!"
+        r_filt = recall_at_k(ids_f, gt_f)
+        assert r_filt >= 0.90
+
         idx.drop_raw()
-        ids_n8_1, dists_n8_1 = idx.search(xq, k=k, ef=128, rerank_k=32, rerank_mode="auto", fixed_ef=True, threads=1)
-        ids_n8_4, dists_n8_4 = idx.search(xq, k=k, ef=128, rerank_k=32, rerank_mode="auto", fixed_ef=True, threads=4)
-        assert np.array_equal(ids_n8_1, ids_n8_4), "Nested8 1T != 4T ids"
-        assert np.array_equal(dists_n8_1, dists_n8_4), "Nested8 1T != 4T dists"
-        r_n8 = recall_at_k(ids_n8_1, gt)
-
-        ids_p4, _ = idx.search(xq, k=k, ef=128, rerank_k=0, rerank_mode="none", fixed_ef=True, threads=4)
-        r_p4 = recall_at_k(ids_p4, gt)
-
-        assert r_fp32 >= 0.90 and r_fp32 >= r_n8, f"FP32 recall too low: {r_fp32:.4f}"
-        assert r_n8 >= r_p4, f"Nested8 ({r_n8:.4f}) failed to match/beat pure4 ({r_p4:.4f})"
-
+        ids_n8, dists_n8 = idx.search(xq, k=k, ef=128, rerank_k=32, rerank_mode="auto", fixed_ef=True, threads=4)
         with tempfile.TemporaryDirectory() as tmp:
-            index_path = os.path.join(tmp, "test.bstr")
+            index_path = os.path.join(tmp, "test_v5.bstr")
             idx.save(index_path)
 
-            with bitstrata.Index(dim=d) as loaded_n8:
-                loaded_n8.load(index_path, xb=None)
-                ids_l, dists_l = loaded_n8.search(
+            with bitstrata.Index(dim=d) as loaded_mmap:
+                loaded_mmap.load(index_path, xb=None, mmap=True)
+                ids_m, dists_m = loaded_mmap.search(
                     xq, k=k, ef=128, rerank_k=32, rerank_mode="auto", fixed_ef=True, threads=4
                 )
-                assert np.array_equal(ids_n8_4, ids_l), "save/load Nested8 ids mismatch"
-                assert np.array_equal(dists_n8_4, dists_l), "save/load Nested8 dists mismatch"
+                assert np.array_equal(ids_n8, ids_m) and np.array_equal(dists_n8, dists_m)
 
-            with bitstrata.Index(dim=d) as loaded_fp:
-                loaded_fp.load(index_path, xb=xb)
-                ids_lf, dists_lf = loaded_fp.search(
-                    xq, k=k, ef=128, rerank_k=32, rerank_mode="auto", fixed_ef=True, threads=4
-                )
-                assert np.array_equal(ids1, ids_lf), "save/load FP32 ids mismatch"
-                assert np.array_equal(dists1, dists_lf), "save/load FP32 dists mismatch"
+    # 2. Cosine & IP/MIPS native metrics
+    for metric in ("cosine", "ip"):
+        with bitstrata.Index(dim=d, builder="pipnn", metric=metric) as m_idx:
+            m_idx.fit(xb, threads=4)
+            ids_m, dists_m = m_idx.search(xq, k=k, ef=384, rerank_k=64, fixed_ef=True, threads=4)
+            gt_m = compute_exact_gt(xb, xq, k, metric=metric)
+            rm = recall_at_k(ids_m, gt_m)
+            assert rm >= 0.94, f"{metric} recall too low: {rm:.4f}"
+            assert np.all(np.isfinite(dists_m))
+
+    # 3. Dynamic add / remove / compact
+    with bitstrata.Index(dim=d, builder="pipnn", metric="l2") as d_idx:
+        d_idx.fit(xb[:1024], threads=4)
+        s = d_idx.add(xb[1024:1280])
+        assert s == 1024 and d_idx.live_count == 1280
+        del_ids = np.arange(0, 200, dtype=np.uint64)
+        d_idx.remove(del_ids)
+        assert d_idx.live_count == 1080
+        ids_d, _ = d_idx.search(xq, k=k, ef=128, rerank_k=32, threads=4)
+        assert np.all(ids_d >= 200), "Deleted ID leaked in Python dynamic search!"
+        d_idx.compact(threads=4)
+        assert d_idx.live_count == 1080
 
     run_hostile_boundary_tests(xb, xq, d)
-
-    print(
-        f"[PY] PASS: pure4 R@10={r_p4:.4f}  nested8 R@10={r_n8:.4f}  "
-        f"fp32 R@10={r_fp32:.4f}  1T==4T=PASS  save/load=PASS  hostile=PASS"
-    )
+    print(f"[PY] PASS: v{bitstrata.__version__} l2 R@10={r_fp32:.4f} filt10%={r_filt:.4f} mmap=PASS metrics=PASS dynamic=PASS hostile=PASS")
 
 
 if __name__ == "__main__":

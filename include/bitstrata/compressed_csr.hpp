@@ -156,8 +156,46 @@ public:
             throw std::runtime_error("Corrupt CompressedCSR compressed_adj_bytes mismatch");
         }
 
+        validate_structure();
+    }
+
+    void attach_views(size_t num_nodes,
+                      const uint64_t* offsets_ptr, size_t offsets_count,
+                      const uint8_t* degrees_ptr, size_t degrees_count,
+                      const uint8_t* arena_ptr, size_t arena_bytes,
+                      size_t raw_adj_bytes) {
+        if (offsets_count != num_nodes + 1) {
+            throw std::runtime_error("Corrupt BSTRv500 CSR offsets size");
+        }
+        if (degrees_count != num_nodes) {
+            throw std::runtime_error("Corrupt BSTRv500 CSR degrees size");
+        }
+        num_nodes_ = num_nodes;
+        raw_adj_bytes_ = raw_adj_bytes;
+        compressed_adj_bytes_ = arena_bytes;
+        meta_bytes_ = (num_nodes + 1) * sizeof(uint64_t) + num_nodes * sizeof(uint8_t);
+        offsets_.attach_view(offsets_ptr, offsets_count);
+        degrees_.attach_view(degrees_ptr, degrees_count);
+        arena_.attach_view(arena_ptr, arena_bytes);
+        validate_structure();
+    }
+
+    const AlignedBuffer<uint64_t>& offsets_buf() const noexcept { return offsets_; }
+    const AlignedBuffer<uint8_t>& degrees_buf() const noexcept { return degrees_; }
+    const AlignedBuffer<uint8_t>& arena_buf() const noexcept { return arena_; }
+
+    void validate_structure() const {
         // Strict untrusted-file verification of CSR offsets, LEB128 varints, and neighbor IDs.
         // Zero overhead in hot decode_neighbors() loop!
+        if (offsets_.size() != num_nodes_ + 1) {
+            throw std::runtime_error("Corrupt CompressedCSR offsets size");
+        }
+        if (degrees_.size() != num_nodes_) {
+            throw std::runtime_error("Corrupt CompressedCSR degrees size");
+        }
+        if (compressed_adj_bytes_ != arena_.size()) {
+            throw std::runtime_error("Corrupt CompressedCSR compressed_adj_bytes mismatch");
+        }
         const uint64_t arena_sz = static_cast<uint64_t>(arena_.size());
         if (offsets_[0] != 0 || offsets_[num_nodes_] > arena_sz) {
             throw std::runtime_error("Corrupt CompressedCSR offset bounds");

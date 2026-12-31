@@ -50,6 +50,14 @@ static BuilderKind parse_builder(const std::string& s) {
     throw std::invalid_argument("Unknown --builder: " + s);
 }
 
+static Metric parse_metric_cli(const std::string& s) {
+    Metric m = Metric::L2;
+    if (!parse_metric_str(s.c_str(), m)) {
+        throw std::invalid_argument("Unknown --metric: " + s + " (expected l2|cosine|ip)");
+    }
+    return m;
+}
+
 static void print_flat_header() {
     std::cout << "| Kernel   |    D | Bq | T | ns/32-vecs |      QPS | Recall@10 | Tail-P99 R@10 | Survivor% | Bytes Saved% | VmRSS MiB |\n";
     std::cout << "|----------|-----:|---:|--:|-----------:|---------:|----------:|--------------:|----------:|-------------:|----------:|\n";
@@ -125,7 +133,7 @@ static int run_shootout(size_t n_base, size_t n_queries) {
     const uint32_t thread_counts[] = {1, 8};
     const KernelKind kernels[] = {KernelKind::Scalar, KernelKind::Split256, KernelKind::Vpopcnt};
 
-    std::cout << "# BitStrata v4.0 Dual-Path SIMD Flat Shootout\n";
+    std::cout << "# BitStrata v5.0 Dual-Path SIMD Flat Shootout\n";
     std::cout << "Config: N=" << n_base << ", Q=" << n_queries << ", k=10, clipping=t*\n\n";
     print_flat_header();
 
@@ -169,8 +177,9 @@ static int run_pareto_sweep(const HubGraphIndex& graph,
     const uint32_t efs[] = {32, 48, 64, 96, 128, 192};
     const auto mem = graph.index_memory_bytes();
 
-    std::cout << "# BitStrata v4.0 Pareto Sweep (PiPNN + TurboSlice + Nested8 + Fixed Elastic)\n";
-    std::cout << "Config: N=" << graph.num_vectors() << ", D=" << graph.codec().dim()
+    std::cout << "# BitStrata v5.0 Pareto Sweep (PiPNN + TurboSlice + Nested8 + Fixed Elastic)\n";
+    std::cout << "Config: N=" << graph.num_vectors() << ", D=" << graph.dim()
+              << ", metric=" << metric_name(graph.metric())
               << ", Q=" << queries.count << ", k=" << base_cfg.k
               << ", builder=" << builder_name(graph.builder_kind())
               << ", R=" << graph.degree()
@@ -242,7 +251,7 @@ static int run_graph_ablation(const std::string& base_path,
         gt = compute_exact_gt(base, queries, 10);
     }
 
-    std::cout << "# BitStrata v4.0 Graph Ablation (PiPNN vs Vamana, Nested8 vs FP32, Elastic vs Fixed)\n";
+    std::cout << "# BitStrata v5.0 Graph Ablation (PiPNN vs Vamana, Nested8 vs FP32, Elastic vs Fixed)\n";
     std::cout << "Config: N=" << base.count << ", D=" << base.dim
               << ", Q=" << queries.count << ", T=" << threads
               << ", gate_gamma=" << std::fixed << std::setprecision(2) << gate_gamma
@@ -341,7 +350,7 @@ static void print_usage(const char* prog) {
               << "  " << prog << " --mode <flat|graph> [--fvecs base.fvecs] --query query.fvecs [--gt gt.ivecs]\n"
               << "       [--save-index idx.bstr] [--load-index idx.bstr] [--pareto-sweep]\n"
               << "       --k 10 --bq <2|4> --kernel <scalar|split256|vpopcnt|auto> --threads <1|8>\n"
-              << "       [--builder <pipnn|vamana>] [--degree <0|R>] [--polish-l 0] [--hub-ratio 0.15]\n"
+              << "       [--builder <pipnn|vamana>] [--metric <l2|cosine|ip>] [--degree <0|R>] [--polish-l 0] [--hub-ratio 0.15]\n"
               << "       [--prefilter <auto|turboslice|plane0|none>] [--slice-z 2.2] [--direct-cold <auto|0|1>]\n"
               << "       [--rerank-mode <auto|fp32|nested8|none>] [--rerank-k 0] [--drop-raw]\n"
               << "       [--ef-min 32] [--ef-max 128] [--fixed-ef N] [--gate-gamma 1.15] [--patience 14]\n";
@@ -413,6 +422,8 @@ int main(int argc, char** argv) {
             build_cfg.hub_ratio = std::strtof(argv[++i], nullptr);
         } else if (arg == "--builder" && i + 1 < argc) {
             build_cfg.builder = parse_builder(argv[++i]);
+        } else if (arg == "--metric" && i + 1 < argc) {
+            build_cfg.metric = parse_metric_cli(argv[++i]);
         } else if (arg == "--degree" && i + 1 < argc) {
             build_cfg.R = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         } else if (arg == "--polish-l" && i + 1 < argc) {
@@ -554,6 +565,8 @@ int main(int argc, char** argv) {
         print_graph_header();
         print_graph_summary(mem, m, drop_raw ? "graph (raw dropped)" : "graph");
         std::cout << "\nbuilder=" << builder_name(graph.builder_kind())
+                  << "  metric=" << metric_name(graph.metric())
+                  << "  reordered=" << (graph.is_reordered() ? "true" : "false")
                   << "  R=" << graph.degree()
                   << "  nested8_MiB=" << std::fixed << std::setprecision(2)
                   << (mem.nested8_bytes / (1024.0 * 1024.0))

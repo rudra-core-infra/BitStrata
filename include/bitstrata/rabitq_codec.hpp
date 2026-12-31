@@ -893,6 +893,164 @@ public:
         }
     }
 
+    struct V5Views {
+        size_t dim = 0;
+        size_t num_vectors = 0;
+        double sum_ip4 = 0.0;
+        size_t nonzero_count = 0;
+        bool has_nested8 = false;
+        RaBitQParams params{};
+        const float* centroid = nullptr;
+        const uint64_t* plane0_words = nullptr;
+        const uint8_t* plane0_fastscan = nullptr;
+        size_t plane0_fastscan_count = 0;
+        const uint8_t* plane1_ex3 = nullptr;
+        size_t plane1_ex3_count = 0;
+        const uint8_t* plane1_u4_nibbles = nullptr;
+        const uint8_t* plane1_u4_residual = nullptr;
+        const float* f_add = nullptr;
+        const float* f_rescale = nullptr;
+        const float* f_error_base = nullptr;
+        const float* f_rescale_ex = nullptr;
+        const float* f_rescale_n8 = nullptr;
+        const uint16_t* popcnt_b = nullptr;
+    };
+
+    void attach_v5_views(const V5Views& v) {
+        if (v.dim == 0 || v.dim > (1ULL << 20)) {
+            throw std::runtime_error("Corrupt BSTRv500 RaBitQ dim");
+        }
+        if (v.num_vectors == 0 || v.num_vectors > static_cast<size_t>(0x7FFFFFFFU)) {
+            throw std::runtime_error("Corrupt BSTRv500 RaBitQ num_vectors");
+        }
+        dim_ = v.dim;
+        num_vectors_ = v.num_vectors;
+        params_ = v.params;
+        rotator_.init(dim_, params_.rot_seed);
+        d_pad_ = rotator_.d_pad();
+        num_words_ = d_pad_ / 64;
+        num_groups4_ = d_pad_ / 4;
+        bytes_per_vec_ex_ = (d_pad_ / 8) * 3;
+        bytes_per_vec_nibbles_ = d_pad_ / 2;
+        num_blocks_ = (num_vectors_ + kBlockSize - 1) / kBlockSize;
+        n_pad_ = num_blocks_ * kBlockSize;
+        sum_ip4_ = v.sum_ip4;
+        nonzero_count_ = v.nonzero_count;
+        has_nested8_ = v.has_nested8;
+
+        centroid_.attach_view(v.centroid, dim_);
+        plane0_words_.attach_view(v.plane0_words, n_pad_ * num_words_);
+        if (v.plane0_fastscan != nullptr && v.plane0_fastscan_count > 0) {
+            if (v.plane0_fastscan_count != num_blocks_ * num_groups4_ * 16) {
+                throw std::runtime_error("Corrupt BSTRv500 plane0_fastscan count");
+            }
+            plane0_fastscan_.attach_view(v.plane0_fastscan, v.plane0_fastscan_count);
+        } else {
+            plane0_fastscan_.reset();
+        }
+        if (v.plane1_ex3 != nullptr && v.plane1_ex3_count > 0) {
+            if (v.plane1_ex3_count != n_pad_ * bytes_per_vec_ex_) {
+                throw std::runtime_error("Corrupt BSTRv500 plane1_ex3 count");
+            }
+            plane1_ex3_.attach_view(v.plane1_ex3, v.plane1_ex3_count);
+        } else {
+            plane1_ex3_.reset();
+        }
+        plane1_u4_nibbles_.attach_view(v.plane1_u4_nibbles, n_pad_ * bytes_per_vec_nibbles_);
+        if (has_nested8_) {
+            plane1_u4_residual_.attach_view(v.plane1_u4_residual, n_pad_ * bytes_per_vec_nibbles_);
+            f_rescale_n8_.attach_view(v.f_rescale_n8, n_pad_);
+        } else {
+            plane1_u4_residual_.reset();
+            f_rescale_n8_.reset();
+        }
+        f_add_.attach_view(v.f_add, n_pad_);
+        f_rescale_.attach_view(v.f_rescale, n_pad_);
+        f_error_base_.attach_view(v.f_error_base, n_pad_);
+        f_rescale_ex_.attach_view(v.f_rescale_ex, n_pad_);
+        popcnt_b_.attach_view(v.popcnt_b, n_pad_);
+    }
+
+    // Build a compacted RaBitQIndex containing only the selected old internal IDs (zero raw FP32 needed).
+    void compact_from(const RaBitQIndex& src, const size_t* keep_old_ids, size_t new_n) {
+        if (new_n == 0) {
+            throw std::invalid_argument("RaBitQIndex::compact_from requires new_n > 0");
+        }
+        dim_ = src.dim_;
+        d_pad_ = src.d_pad_;
+        num_vectors_ = new_n;
+        num_blocks_ = (new_n + kBlockSize - 1) / kBlockSize;
+        n_pad_ = num_blocks_ * kBlockSize;
+        num_words_ = src.num_words_;
+        num_groups4_ = src.num_groups4_;
+        bytes_per_vec_ex_ = src.bytes_per_vec_ex_;
+        bytes_per_vec_nibbles_ = src.bytes_per_vec_nibbles_;
+        sum_ip4_ = src.sum_ip4_;
+        nonzero_count_ = new_n;
+        has_nested8_ = src.has_nested8_;
+        params_ = src.params_;
+        params_.build_fastscan_layout = false;
+        params_.build_ex3_layout = false;
+        rotator_.init(dim_, params_.rot_seed);
+
+        centroid_.allocate(dim_);
+        std::memcpy(centroid_.data(), src.centroid_.data(), dim_ * sizeof(float));
+        plane0_words_.allocate(n_pad_ * num_words_);
+        plane0_fastscan_.reset();
+        plane1_ex3_.reset();
+        plane1_u4_nibbles_.allocate(n_pad_ * bytes_per_vec_nibbles_);
+        if (has_nested8_) {
+            plane1_u4_residual_.allocate(n_pad_ * bytes_per_vec_nibbles_);
+            f_rescale_n8_.allocate(n_pad_);
+        } else {
+            plane1_u4_residual_.reset();
+            f_rescale_n8_.reset();
+        }
+        f_add_.allocate(n_pad_);
+        f_rescale_.allocate(n_pad_);
+        f_error_base_.allocate(n_pad_);
+        f_rescale_ex_.allocate(n_pad_);
+        popcnt_b_.allocate(n_pad_);
+
+        for (size_t nid = 0; nid < new_n; ++nid) {
+            const size_t oid = keep_old_ids[nid];
+            const size_t dst_row = (nid / kBlockSize) * kBlockSize + (nid % kBlockSize);
+            const size_t src_row = (oid / kBlockSize) * kBlockSize + (oid % kBlockSize);
+            std::memcpy(plane0_words_.data() + dst_row * num_words_,
+                        src.plane0_words_.data() + src_row * num_words_,
+                        num_words_ * sizeof(uint64_t));
+            std::memcpy(plane1_u4_nibbles_.data() + nid * bytes_per_vec_nibbles_,
+                        src.plane1_u4_nibbles_.data() + oid * bytes_per_vec_nibbles_,
+                        bytes_per_vec_nibbles_);
+            if (has_nested8_) {
+                std::memcpy(plane1_u4_residual_.data() + nid * bytes_per_vec_nibbles_,
+                            src.plane1_u4_residual_.data() + oid * bytes_per_vec_nibbles_,
+                            bytes_per_vec_nibbles_);
+                f_rescale_n8_[nid] = src.f_rescale_n8_[oid];
+            }
+            f_add_[nid] = src.f_add_[oid];
+            f_rescale_[nid] = src.f_rescale_[oid];
+            f_error_base_[nid] = src.f_error_base_[oid];
+            f_rescale_ex_[nid] = src.f_rescale_ex_[oid];
+            popcnt_b_[nid] = src.popcnt_b_[oid];
+        }
+    }
+
+    double raw_sum_ip4() const noexcept { return sum_ip4_; }
+    size_t raw_nonzero_count() const noexcept { return nonzero_count_; }
+    const AlignedBuffer<float>& centroid_buf() const noexcept { return centroid_; }
+    const AlignedBuffer<uint64_t>& plane0_words_buf() const noexcept { return plane0_words_; }
+    const AlignedBuffer<uint8_t>& plane0_fastscan_buf() const noexcept { return plane0_fastscan_; }
+    const AlignedBuffer<uint8_t>& plane1_ex3_buf() const noexcept { return plane1_ex3_; }
+    const AlignedBuffer<uint8_t>& plane1_u4_nibbles_buf() const noexcept { return plane1_u4_nibbles_; }
+    const AlignedBuffer<uint8_t>& plane1_u4_residual_buf() const noexcept { return plane1_u4_residual_; }
+    const AlignedBuffer<float>& f_add_buf() const noexcept { return f_add_; }
+    const AlignedBuffer<float>& f_rescale_buf() const noexcept { return f_rescale_; }
+    const AlignedBuffer<float>& f_error_base_buf() const noexcept { return f_error_base_; }
+    const AlignedBuffer<float>& f_rescale_ex_buf() const noexcept { return f_rescale_ex_; }
+    const AlignedBuffer<float>& f_rescale_n8_buf() const noexcept { return f_rescale_n8_; }
+    const AlignedBuffer<uint16_t>& popcnt_b_buf() const noexcept { return popcnt_b_; }
+
 private:
     size_t dim_ = 0;
     size_t d_pad_ = 0;

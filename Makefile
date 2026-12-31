@@ -1,3 +1,4 @@
+# BitStrata v5.0 (Public Release v2.0.0)
 CXX       ?= g++
 CXXFLAGS  := -std=c++20 -O3 -DNDEBUG -Wall -Wextra -Wpedantic -Wshadow -Werror -Iinclude -pthread
 BUILD_DIR := build

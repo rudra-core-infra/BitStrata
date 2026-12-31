@@ -100,6 +100,94 @@ inline const char* kernel_name(KernelKind k) noexcept {
     return "unknown";
 }
 
+#if defined(BITSTRATA_USE_RUNTIME_DISPATCH)
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wuninitialized"
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+#endif
+__attribute__((target("avx512f")))
+inline float dot_f32_avx512f(const float* a, const float* b, size_t dim) noexcept {
+    const size_t vec_end = dim & ~size_t{31};
+    __m512 acc0 = _mm512_setzero_ps();
+    __m512 acc1 = _mm512_setzero_ps();
+    for (size_t i = 0; i < vec_end; i += 32) {
+        acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i), acc0);
+        acc1 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i + 16), _mm512_loadu_ps(b + i + 16), acc1);
+    }
+    float sum = _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+    for (size_t j = vec_end; j < dim; ++j) sum += a[j] * b[j];
+    return sum;
+}
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+
+__attribute__((target("avx2,fma")))
+inline float dot_f32_avx2(const float* a, const float* b, size_t dim) noexcept {
+    const size_t vec_end = dim & ~size_t{15};
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    for (size_t i = 0; i < vec_end; i += 16) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8), acc1);
+    }
+    const __m256 s256 = _mm256_add_ps(acc0, acc1);
+    const __m128 s128 = _mm_add_ps(_mm256_castps256_ps128(s256),
+                                   _mm256_extractf128_ps(s256, 1));
+    const __m128 shuf = _mm_movehdup_ps(s128);
+    const __m128 sums = _mm_add_ps(s128, shuf);
+    const __m128 shuf2 = _mm_movehl_ps(sums, sums);
+    float sum = _mm_cvtss_f32(_mm_add_ss(sums, shuf2));
+    for (size_t j = vec_end; j < dim; ++j) sum += a[j] * b[j];
+    return sum;
+}
+#endif
+
+inline float dot_f32_simd(const float* a, const float* b, size_t dim) noexcept {
+#if defined(BITSTRATA_USE_RUNTIME_DISPATCH)
+    const RuntimeSimdLevel lvl = detect_runtime_simd();
+    if (lvl >= RuntimeSimdLevel::Avx512Vpopcnt) {
+        return dot_f32_avx512f(a, b, dim);
+    }
+    if (lvl == RuntimeSimdLevel::Avx2Fma) {
+        return dot_f32_avx2(a, b, dim);
+    }
+    float sum = 0.0f;
+    for (size_t i = 0; i < dim; ++i) sum += a[i] * b[i];
+    return sum;
+#else
+    size_t i = 0;
+#if defined(__AVX512F__)
+    __m512 acc0 = _mm512_setzero_ps();
+    __m512 acc1 = _mm512_setzero_ps();
+    for (; i + 32 <= dim; i += 32) {
+        acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i), acc0);
+        acc1 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i + 16), _mm512_loadu_ps(b + i + 16), acc1);
+    }
+    float sum = _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+#elif defined(__AVX2__)
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    for (; i + 16 <= dim; i += 16) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8), acc1);
+    }
+    const __m256 s256 = _mm256_add_ps(acc0, acc1);
+    const __m128 s128 = _mm_add_ps(_mm256_castps256_ps128(s256),
+                                   _mm256_extractf128_ps(s256, 1));
+    const __m128 shuf = _mm_movehdup_ps(s128);
+    const __m128 sums = _mm_add_ps(s128, shuf);
+    const __m128 shuf2 = _mm_movehl_ps(sums, sums);
+    float sum = _mm_cvtss_f32(_mm_add_ss(sums, shuf2));
+#else
+    float sum = 0.0f;
+#endif
+    for (; i < dim; ++i) sum += a[i] * b[i];
+    return sum;
+#endif
+}
+
 // Decompose quantized query q_u[0..d_pad-1] into B_q bit-planes of uint64_t words.
 // out_planes layout: [b * num_words + w] for b in [0, b_q), w in [0, num_words).
 inline void build_query_bitplanes(const uint8_t* q_u, size_t d_pad, uint32_t b_q,

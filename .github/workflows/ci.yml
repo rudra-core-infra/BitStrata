@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -21,17 +21,21 @@ jobs:
       - name: Install NumPy
         run: pip install --upgrade pip numpy
 
-      - name: Portable AVX2+FMA+POPCNT (19/19)
+      - name: Portable AVX2+FMA+POPCNT (32/32)
         run: |
           make clean && make portable && make test
 
-      - name: Pure Scalar Fallback (19/19)
+      - name: Pure Scalar Fallback (32/32)
         run: |
           make clean && make scalar && make test
 
-      - name: ASan + UBSan (19/19, 0 errors, 0 leaks)
+      - name: ASan + UBSan (32/32, 0 errors, 0 leaks)
         run: |
           make clean && make asan
+
+      - name: TSan (32/32, 0 data races)
+        run: |
+          make clean && make tsan
 
       - name: Universal Runtime-Dispatch Shared Library + Python API
         run: |

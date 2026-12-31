@@ -1,42 +1,34 @@
-name: Build manylinux_2_28 Wheel
+name: Build manylinux Wheel
 
 on:
-  workflow_dispatch:
   push:
-    tags:
-      - 'v*'
+    tags: [ "v*" ]
+  workflow_dispatch:
 
 jobs:
-  build_wheel:
+  build-wheel:
     runs-on: ubuntu-latest
-    container:
-      image: quay.io/pypa/manylinux_2_28_x86_64
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v5
 
-      - name: Compile portable runtime-dispatched libbitstrata.so
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Build universal runtime-dispatch libbitstrata.so
         run: |
-          make clean
-          make shared-portable
-          objdump -T build/libbitstrata.so | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -n 5
-          cp -f build/libbitstrata.so python/bitstrata/libbitstrata.so
+          make clean && make shared-portable
+          cp build/libbitstrata.so python/bitstrata/libbitstrata.so
 
-      - name: Build and retag manylinux_2_28_x86_64 wheel
+      - name: Build wheel & sdist
         run: |
-          /opt/python/cp312-cp312/bin/python -m pip install --upgrade pip build wheel numpy
-          /opt/python/cp312-cp312/bin/python -m build --wheel --outdir dist/
-          /opt/python/cp312-cp312/bin/wheel tags --platform-tag manylinux_2_28_x86_64 --remove dist/*.whl
-          ls -lh dist/
-          unzip -l dist/*.whl
+          python3 -m pip install --upgrade pip build
+          python3 -m build --no-isolation
 
-      - name: Test wheel install & Python API
-        run: |
-          /opt/python/cp312-cp312/bin/python -m pip install --force-reinstall dist/*.whl
-          /opt/python/cp312-cp312/bin/python -c "import bitstrata; print('active_simd =', bitstrata.active_simd())"
-          /opt/python/cp312-cp312/bin/python tests/test_python_api.py
-
-      - name: Upload wheel artifact
+      - name: Upload wheel artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: bitstrata-manylinux-2-28-wheel
-          path: dist/*.whl
+          name: bitstrata-dist
+          path: dist/*

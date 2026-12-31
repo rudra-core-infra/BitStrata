@@ -1053,6 +1053,7 @@ static void test_pipnn_determinism_and_bstrv400_compat() {
     hc1.builder = BuilderKind::PiPNN;
     hc1.build_nested8 = true;
     hc1.build_threads = 1;
+    hc1.enable_reordering = false;  // Legacy BSTRv310 format has no ext_ids_ table
 
     HubGraphConfig hc4 = hc1;
     hc4.build_threads = 4;
@@ -1082,9 +1083,9 @@ static void test_pipnn_determinism_and_bstrv400_compat() {
     check_true(m4.recall_at_k >= mv.recall_at_k - 0.05,
                "PiPNN Recall@10 lagged > 5% behind Vamana");
 
-    // BSTRv400 save/load round-trip (with nested8).
+    // BSTRv400 legacy backward-compat round-trip (with nested8).
     const std::string path_v4 = "/tmp/bitstrata_v400_test.bstr";
-    g4.save_index(path_v4);
+    g4.save_index_legacy_v400(path_v4);
     HubGraphIndex loaded_v4;
     loaded_v4.load_index(path_v4);
     std::remove(path_v4.c_str());
@@ -1696,8 +1697,650 @@ static void test_c_api_hostile_lifecycle_abuse() {
     std::cout << "  PASS (all hostile C-ABI lifecycle & boundary abuse cases cleanly rejected)\n";
 }
 
+// Local exact metric GT helper for v5.0 verification tests.
+static std::vector<std::vector<uint32_t>> compute_metric_gt_local(
+    const float* xb, size_t n, const float* xq, size_t nq, size_t d,
+    size_t k, Metric metric, const uint64_t* allowed_bitset = nullptr,
+    size_t bitset_words = 0, const std::vector<uint8_t>* alive = nullptr) {
+    std::vector<std::vector<uint32_t>> gt(nq);
+    std::vector<float> q_norm(d, 0.0f);
+    for (size_t qi = 0; qi < nq; ++qi) {
+        const float* q = xq + qi * d;
+        float q_is_zero = 0.0f;
+        if (metric == Metric::Cosine) {
+            const float norm = compute_vec_norm(q, d);
+            if (!std::isfinite(norm) || norm < 1e-12f) {
+                std::fill(q_norm.begin(), q_norm.end(), 0.0f);
+                q_is_zero = 1.0f;
+            } else {
+                const float inv = 1.0f / norm;
+                for (size_t j = 0; j < d; ++j) q_norm[j] = q[j] * inv;
+            }
+        }
+        std::vector<std::pair<float, uint32_t>> scored;
+        scored.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            if (alive != nullptr && !(*alive)[i]) continue;
+            if (allowed_bitset != nullptr) {
+                const size_t w = i >> 6;
+                if (w >= bitset_words || ((allowed_bitset[w] >> (i & 63U)) & 1ULL) == 0ULL) {
+                    continue;
+                }
+            }
+            const float dist = exact_metric_dist_from_raw(
+                q, (metric == Metric::Cosine) ? q_norm.data() : q,
+                q_is_zero, xb + i * d, d, metric);
+            scored.emplace_back(dist, static_cast<uint32_t>(i));
+        }
+        std::sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) {
+            if (a.first != b.first) return a.first < b.first;
+            return a.second < b.second;
+        });
+        const size_t take = std::min(k, scored.size());
+        gt[qi].resize(take);
+        for (size_t j = 0; j < take; ++j) {
+            gt[qi][j] = scored[j].second;
+        }
+    }
+    return gt;
+}
+
+static double compute_recall_vs_vec_gt(const std::vector<Candidate>& got,
+                                       const std::vector<std::vector<uint32_t>>& gt,
+                                       size_t k) {
+    size_t hits = 0;
+    size_t denom = 0;
+    for (size_t qi = 0; qi < gt.size(); ++qi) {
+        const auto& row = gt[qi];
+        denom += row.size();
+        for (size_t j = 0; j < k; ++j) {
+            const uint32_t id = got[qi * k + j].id;
+            if (id == std::numeric_limits<uint32_t>::max()) continue;
+            for (uint32_t g : row) {
+                if (id == g) {
+                    ++hits;
+                    break;
+                }
+            }
+        }
+    }
+    return (denom > 0) ? (static_cast<double>(hits) / static_cast<double>(denom)) : 1.0;
+}
+
+static void test_native_cosine_metric() {
+    std::cout << "[TEST 25] Native Cosine metric (varied norms + zero-vector NaN guard)...\n";
+    constexpr size_t N = 1536;
+    constexpr size_t D = 128;
+    constexpr size_t Q = 48;
+    constexpr size_t K = 10;
+
+    SyntheticConfig sc;
+    sc.num_base = N;
+    sc.num_queries = Q;
+    sc.dim = D;
+    sc.num_clusters = 16;
+    sc.cluster_spread = 1.2f;
+    sc.intra_std = 0.4f;
+    sc.anisotropy_ratio = 4.0f;
+    sc.seed = 25251U;
+    auto ds = generate_clustered_anisotropic(sc);
+
+    // Rescale vectors aggressively (0.05x .. 20.0x) so raw L2 != Cosine!
+    std::mt19937 rng(25252U);
+    std::uniform_real_distribution<float> scale_dist(0.05f, 20.0f);
+    for (size_t i = 0; i < N; ++i) {
+        const float s = scale_dist(rng);
+        for (size_t d = 0; d < D; ++d) ds.base.data[i * D + d] *= s;
+    }
+    for (size_t i = 0; i < Q; ++i) {
+        const float s = scale_dist(rng);
+        for (size_t d = 0; d < D; ++d) ds.queries.data[i * D + d] *= s;
+    }
+    // Inject exact zero vectors in DB and query to test zero-norm safety.
+    std::fill_n(ds.base.data.data() + 7 * D, D, 0.0f);
+    std::fill_n(ds.queries.data.data() + 0 * D, D, 0.0f);
+
+    const auto gt = compute_metric_gt_local(
+        ds.base.data.data(), N, ds.queries.data.data(), Q, D, K, Metric::Cosine);
+
+    HubGraphConfig hc;
+    hc.R = 32;
+    hc.L_build = 80;
+    hc.builder = BuilderKind::PiPNN;
+    hc.metric = Metric::Cosine;
+    hc.build_nested8 = true;
+    hc.build_threads = 4;
+
+    HubGraphIndex g;
+    (void)g.build(ds.base.data.data(), N, D, hc);
+    check_true(g.metric() == Metric::Cosine, "Index lost Metric::Cosine");
+
+    GraphSearchConfig gc;
+    gc.k = K; gc.ef_min = 64; gc.ef_max = 128; gc.patience = 24;
+    gc.rerank_k = 32; gc.rerank_mode = RerankMode::Fp32; gc.adaptive_ef = false; gc.threads = 4;
+
+    std::vector<Candidate> r1(Q * K), r4(Q * K);
+    gc.threads = 1;
+    g.search_batch_raw(ds.queries.data.data(), Q, gc, r1.data(), ds.base.data.data());
+    gc.threads = 4;
+    g.search_batch_raw(ds.queries.data.data(), Q, gc, r4.data(), ds.base.data.data());
+
+    for (size_t i = 0; i < Q * K; ++i) {
+        check_true(r1[i].id == r4[i].id && r1[i].dist == r4[i].dist, "Cosine 1T != 4T");
+        check_true(std::isfinite(r4[i].dist), "Cosine produced non-finite distance");
+        check_true(r4[i].dist >= -1e-5f && r4[i].dist <= 2.0f + 1e-5f,
+                   "Cosine distance outside [0, 2]");
+    }
+    const double recall = compute_recall_vs_vec_gt(r4, gt, K);
+    check_true(recall >= 0.95, "Cosine R@10 < 0.95");
+
+    std::cout << "  Cosine R@10=" << std::fixed << std::setprecision(4) << recall
+              << "  zero-vec-guard=PASS  1T==4T=PASS\n";
+    std::cout << "  PASS (Native Cosine verified)\n";
+}
+
+static void test_native_ip_mips_metric() {
+    std::cout << "[TEST 26] Native IP/MIPS metric (norm-preserving 1D augmentation)...\n";
+    constexpr size_t N = 1536;
+    constexpr size_t D = 128;
+    constexpr size_t Q = 48;
+    constexpr size_t K = 10;
+
+    SyntheticConfig sc;
+    sc.num_base = N;
+    sc.num_queries = Q;
+    sc.dim = D;
+    sc.num_clusters = 16;
+    sc.cluster_spread = 1.2f;
+    sc.intra_std = 0.45f;
+    sc.anisotropy_ratio = 4.0f;
+    sc.seed = 26261U;
+    auto ds = generate_clustered_anisotropic(sc);
+
+    std::mt19937 rng(26262U);
+    std::uniform_real_distribution<float> norm_dist(0.2f, 8.0f);
+    std::vector<float> xb = ds.base.data;
+    std::vector<float> xq = ds.queries.data;
+    for (size_t i = 0; i < N; ++i) {
+        double sq = 0.0;
+        for (size_t d = 0; d < D; ++d) {
+            const float v = xb[i * D + d];
+            sq += static_cast<double>(v) * static_cast<double>(v);
+        }
+        const float target = norm_dist(rng);
+        const float scale = target / std::max(1e-6f, static_cast<float>(std::sqrt(sq)));
+        for (size_t d = 0; d < D; ++d) xb[i * D + d] *= scale;
+    }
+
+    const auto gt = compute_metric_gt_local(xb.data(), N, xq.data(), Q, D, K, Metric::IP);
+
+    HubGraphConfig hc;
+    hc.R = 48;
+    hc.L_build = 100;
+    hc.builder = BuilderKind::PiPNN;
+    hc.metric = Metric::IP;
+    hc.build_nested8 = true;
+    hc.build_threads = 4;
+
+    HubGraphIndex g;
+    (void)g.build(xb.data(), N, D, hc);
+    check_true(g.metric() == Metric::IP && g.internal_dim() == D + 1,
+               "IP index missing +1 MIPS augmentation dimension");
+
+    GraphSearchConfig gc;
+    gc.k = K; gc.ef_min = 128; gc.ef_max = 192; gc.patience = 32;
+    gc.rerank_k = 64; gc.rerank_mode = RerankMode::Fp32; gc.adaptive_ef = false; gc.threads = 4;
+
+    std::vector<Candidate> r1(Q * K), r4(Q * K);
+    gc.threads = 1;
+    g.search_batch_raw(xq.data(), Q, gc, r1.data(), xb.data());
+    gc.threads = 4;
+    g.search_batch_raw(xq.data(), Q, gc, r4.data(), xb.data());
+
+    for (size_t i = 0; i < Q * K; ++i) {
+        check_true(r1[i].id == r4[i].id && r1[i].dist == r4[i].dist, "IP 1T != 4T");
+        check_true(std::isfinite(r4[i].dist), "IP produced non-finite distance");
+    }
+    check_true(r4[0].dist < 0.0f, "Expected negative -dot(q,v) for top MIPS match");
+    const double recall = compute_recall_vs_vec_gt(r4, gt, K);
+    check_true(recall >= 0.95, "IP/MIPS R@10 < 0.95");
+
+    std::cout << "  IP/MIPS R@10=" << std::fixed << std::setprecision(4) << recall
+              << "  internal_dim=" << g.internal_dim()
+              << "  top_dist=" << r4[0].dist << "  1T==4T=PASS\n";
+    std::cout << "  PASS (Native IP/MIPS verified)\n";
+}
+
+static void test_vertex_reordering_determinism() {
+    std::cout << "[TEST 27] Cache-aware vertex reordering (PiPNN + Vamana, 1T==8T==rev)...\n";
+    SyntheticConfig sc;
+    sc.num_base = 2048;
+    sc.num_queries = 48;
+    sc.dim = 128;
+    sc.num_clusters = 24;
+    sc.cluster_spread = 1.0f;
+    sc.intra_std = 0.65f;
+    sc.anisotropy_ratio = 5.0f;
+    sc.seed = 27271U;
+    const auto ds = generate_clustered_anisotropic(sc);
+    const auto gt = compute_exact_gt(ds.base, ds.queries, 10);
+
+    for (BuilderKind bk : {BuilderKind::PiPNN, BuilderKind::Vamana}) {
+        HubGraphConfig hc_off;
+        hc_off.R = 32; hc_off.L_build = 80; hc_off.builder = bk;
+        hc_off.build_nested8 = true; hc_off.build_threads = 4;
+        hc_off.enable_reordering = false;
+
+        HubGraphConfig hc_on = hc_off;
+        hc_on.enable_reordering = true;
+
+        HubGraphIndex g_off, g_on;
+        (void)g_off.build(ds.base.data.data(), ds.base.count, sc.dim, hc_off);
+        (void)g_on.build(ds.base.data.data(), ds.base.count, sc.dim, hc_on);
+        check_true(!g_off.is_reordered(), "Expected enable_reordering=false");
+        check_true(g_on.is_reordered(), "Expected enable_reordering=true");
+
+        GraphSearchConfig gc;
+        gc.k = 10; gc.ef_min = 64; gc.ef_max = 128; gc.patience = 24;
+        gc.adaptive_ef = false; gc.rerank_k = 32; gc.rerank_mode = RerankMode::Fp32;
+
+        std::vector<Candidate> r_off, r1, r8, rrev;
+        gc.threads = 4; gc.reverse_order = false;
+        const auto m_off = g_off.search_batch(ds.queries, gc, r_off, &gt, ds.base.data.data());
+        gc.threads = 1;
+        const auto m1 = g_on.search_batch(ds.queries, gc, r1, &gt, ds.base.data.data());
+        gc.threads = 8;
+        const auto m8 = g_on.search_batch(ds.queries, gc, r8, &gt, ds.base.data.data());
+        gc.reverse_order = true;
+        const auto mrev = g_on.search_batch(ds.queries, gc, rrev, &gt, ds.base.data.data());
+
+        check_true(m1.checksum == m8.checksum && m1.checksum == mrev.checksum,
+                   "Reordered graph 1T != 8T != rev");
+        for (size_t i = 0; i < r1.size(); ++i) {
+            check_true(r1[i].id == r8[i].id && r1[i].dist == r8[i].dist, "Reordered 1T != 8T");
+            check_true(r1[i].id == rrev[i].id && r1[i].dist == rrev[i].dist, "Reordered 1T != rev");
+        }
+        check_true(m1.recall_at_k >= m_off.recall_at_k - 0.03,
+                   "Reordered graph recall dropped > 3% vs non-reordered");
+        std::cout << "  " << builder_name(bk)
+                  << " off=" << std::fixed << std::setprecision(4) << m_off.recall_at_k
+                  << "  on=" << m1.recall_at_k << "  1T==8T==rev=PASS\n";
+    }
+    std::cout << "  PASS (PiPNN & Vamana reordering bit-exact + recall parity verified)\n";
+}
+
+static void test_filtered_anns_selectivity_sweep() {
+    std::cout << "[TEST 28] Filtered ANNS selectivity sweep (50%, 10%, 2%, 0.5%, 0%)...\n";
+    constexpr size_t N = 2048;
+    constexpr size_t D = 128;
+    constexpr size_t Q = 48;
+    constexpr size_t K = 10;
+
+    SyntheticConfig sc;
+    sc.num_base = N;
+    sc.num_queries = Q;
+    sc.dim = D;
+    sc.num_clusters = 16;
+    sc.cluster_spread = 1.0f;
+    sc.intra_std = 0.65f;
+    sc.anisotropy_ratio = 5.0f;
+    sc.seed = 28281U;
+    const auto ds = generate_clustered_anisotropic(sc);
+
+    HubGraphConfig hc;
+    hc.R = 32; hc.L_build = 80; hc.builder = BuilderKind::PiPNN;
+    hc.build_nested8 = true; hc.build_threads = 4;
+    HubGraphIndex g;
+    (void)g.build(ds.base.data.data(), N, D, hc);
+
+    const size_t words = (N + 63U) / 64U;
+    std::mt19937 rng(28282U);
+    const double selectivities[] = {0.50, 0.10, 0.02, 0.005, 0.0};
+
+    GraphSearchConfig gc;
+    gc.k = K; gc.ef_min = 96; gc.ef_max = 160; gc.patience = 24;
+    gc.adaptive_ef = false; gc.rerank_k = 32; gc.rerank_mode = RerankMode::Fp32; gc.threads = 4;
+
+    for (double sel : selectivities) {
+        std::vector<uint64_t> mask(words, 0ULL);
+        std::vector<uint32_t> perm(N);
+        std::iota(perm.begin(), perm.end(), 0U);
+        std::shuffle(perm.begin(), perm.end(), rng);
+        const size_t keep = static_cast<size_t>(std::llround(sel * static_cast<double>(N)));
+        for (size_t i = 0; i < keep; ++i) {
+            mask[perm[i] >> 6] |= (1ULL << (perm[i] & 63U));
+        }
+
+        std::vector<Candidate> out(Q * K);
+        g.search_filtered_batch_raw(ds.queries.data.data(), Q, mask.data(), words,
+                                    gc, out.data(), ds.base.data.data());
+
+        if (keep == 0) {
+            for (const auto& c : out) {
+                check_true(c.id == std::numeric_limits<uint32_t>::max() && !std::isfinite(c.dist),
+                           "0% selectivity must return exact sentinels");
+            }
+            std::cout << "  sel=0.0%   keep=0     sentinels=PASS\n";
+            continue;
+        }
+
+        // Verify zero filter leaks across every single query & result slot.
+        for (const auto& c : out) {
+            if (c.id == std::numeric_limits<uint32_t>::max()) continue;
+            check_true(c.id < N, "Filtered search returned OOB ID");
+            const bool allowed = ((mask[c.id >> 6] >> (c.id & 63U)) & 1ULL) != 0ULL;
+            check_true(allowed, "FILTER LEAK: disallowed ID returned!");
+        }
+
+        const auto gt = compute_metric_gt_local(
+            ds.base.data.data(), N, ds.queries.data.data(), Q, D, K,
+            Metric::L2, mask.data(), words, nullptr);
+        const double recall = compute_recall_vs_vec_gt(out, gt, K);
+        check_true(recall >= 0.90, "Filtered ANNS R@10 < 0.90");
+        std::cout << "  sel=" << std::fixed << std::setprecision(1) << (sel * 100.0) << "%"
+                  << "  keep=" << std::setw(4) << keep
+                  << "  R@10=" << std::setprecision(4) << recall << "  leaks=0\n";
+    }
+    std::cout << "  PASS (Filtered ANNS sweep 50%..0% verified, 0 leaks)\n";
+}
+
+static void test_dynamic_add_remove_compact() {
+    std::cout << "[TEST 29] Dynamic add/remove churn (+20%/-30%/+20%) & compact()...\n";
+    constexpr size_t N0 = 1024;
+    constexpr size_t ADD1 = 205;
+    constexpr size_t REM1 = 307;
+    constexpr size_t ADD2 = 205;
+    constexpr size_t N_ALL = N0 + ADD1 + ADD2;
+    constexpr size_t D = 128;
+    constexpr size_t Q = 40;
+    constexpr size_t K = 10;
+
+    SyntheticConfig sc;
+    sc.num_base = N_ALL;
+    sc.num_queries = Q;
+    sc.dim = D;
+    sc.num_clusters = 16;
+    sc.cluster_spread = 1.0f;
+    sc.intra_std = 0.65f;
+    sc.anisotropy_ratio = 5.0f;
+    sc.seed = 29291U;
+    const auto ds = generate_clustered_anisotropic(sc);
+
+    HubGraphConfig hc;
+    hc.R = 32; hc.L_build = 80; hc.builder = BuilderKind::PiPNN;
+    hc.build_nested8 = true; hc.build_threads = 4;
+
+    HubGraphIndex g;
+    (void)g.build(ds.base.data.data(), N0, D, hc);
+    check_true(g.live_count() == N0, "Initial live_count mismatch");
+    check_true(!g.has_dynamic() && !g.has_deletes(), "Fresh index should be static");
+
+    // +20% add
+    const uint64_t s1 = g.add(ds.base.data.data() + N0 * D, ADD1, ds.base.data.data());
+    check_true(s1 == N0 && g.live_count() == N0 + ADD1 && g.has_dynamic(),
+               "First add() metadata mismatch");
+
+    // -30% remove (mix of old & newly added IDs)
+    std::vector<uint8_t> alive(N_ALL, 1);
+    std::vector<uint64_t> del_ids;
+    del_ids.reserve(REM1);
+    for (size_t i = 0; i < REM1; ++i) {
+        const uint64_t eid = (i * 4U) % (N0 + ADD1);
+        if (alive[eid]) {
+            alive[eid] = 0;
+            del_ids.push_back(eid);
+        }
+    }
+    const size_t removed = g.remove(del_ids.data(), del_ids.size());
+    check_true(removed == del_ids.size(), "remove() count mismatch");
+    check_true(g.live_count() == (N0 + ADD1 - del_ids.size()) && g.has_deletes(),
+               "live_count/has_deletes mismatch after remove()");
+
+    // +20% add
+    const uint64_t s2 = g.add(ds.base.data.data() + (N0 + ADD1) * D, ADD2, ds.base.data.data());
+    check_true(s2 == N0 + ADD1, "Second add() start ID mismatch");
+    const size_t expected_live = N_ALL - del_ids.size();
+    check_true(g.live_count() == expected_live, "live_count mismatch after second add()");
+
+    GraphSearchConfig gc;
+    gc.k = K; gc.ef_min = 96; gc.ef_max = 160; gc.patience = 24;
+    gc.adaptive_ef = false; gc.rerank_k = 32; gc.rerank_mode = RerankMode::Fp32; gc.threads = 4;
+
+    const auto gt_live = compute_metric_gt_local(
+        ds.base.data.data(), N_ALL, ds.queries.data.data(), Q, D, K,
+        Metric::L2, nullptr, 0, &alive);
+
+    std::vector<Candidate> out_dyn(Q * K);
+    g.search_batch_raw(ds.queries.data.data(), Q, gc, out_dyn.data(), ds.base.data.data());
+    for (const auto& c : out_dyn) {
+        check_true(c.id < N_ALL && alive[c.id], "Deleted ID leaked in dynamic search!");
+    }
+    const double r_dyn = compute_recall_vs_vec_gt(out_dyn, gt_live, K);
+    check_true(r_dyn >= 0.90, "Dynamic churn R@10 < 0.90");
+
+    // compact() must restore clean static <false, false> fast path!
+    (void)g.compact(4, ds.base.data.data());
+    check_true(!g.has_dynamic() && !g.has_deletes(), "compact() did not restore static fast path");
+    check_true(g.live_count() == expected_live && g.num_vectors() == expected_live,
+               "compact() vector count mismatch");
+
+    std::vector<Candidate> out_cmp(Q * K);
+    g.search_batch_raw(ds.queries.data.data(), Q, gc, out_cmp.data(), ds.base.data.data());
+    for (const auto& c : out_cmp) {
+        check_true(c.id < N_ALL && alive[c.id], "Deleted ID leaked after compact()!");
+    }
+    const double r_cmp = compute_recall_vs_vec_gt(out_cmp, gt_live, K);
+    check_true(r_cmp >= 0.90, "Post-compact R@10 < 0.90");
+
+    std::cout << "  live=" << expected_live << "  dyn R@10=" << std::fixed << std::setprecision(4)
+              << r_dyn << "  compact R@10=" << r_cmp << "  deleted_leaks=0\n";
+    std::cout << "  PASS (Dynamic add/remove churn + compact() static restore verified)\n";
+}
+
+static void test_bstrv500_mmap_and_legacy_compat() {
+    std::cout << "[TEST 30] BSTRv500 save/load + mmap zero-copy + v310/v400 compat + fuzz...\n";
+    SyntheticConfig sc;
+    sc.num_base = 1024;
+    sc.num_queries = 32;
+    sc.dim = 128;
+    sc.num_clusters = 16;
+    sc.seed = 30301U;
+    const auto ds = generate_clustered_anisotropic(sc);
+
+    HubGraphConfig hc;
+    hc.R = 32; hc.L_build = 80; hc.builder = BuilderKind::PiPNN;
+    hc.metric = Metric::L2; hc.build_nested8 = true; hc.build_threads = 4;
+    HubGraphIndex g;
+    (void)g.build(ds.base.data.data(), sc.num_base, sc.dim, hc);
+
+    const std::string p_v5 = "/tmp/bitstrata_v500_test.bstr";
+    const std::string p_v4 = "/tmp/bitstrata_v400_compat.bstr";
+    const std::string p_v3 = "/tmp/bitstrata_v310_compat.bstr";
+    const std::string p_bad = "/tmp/bitstrata_v500_bad.bstr";
+
+    g.save_index(p_v5);
+    g.save_index_legacy_v400(p_v4);
+    g.save_index_legacy_v310(p_v3);
+
+    GraphSearchConfig gc;
+    gc.k = 10; gc.ef_min = 64; gc.ef_max = 128; gc.patience = 24;
+    gc.adaptive_ef = false; gc.rerank_k = 32; gc.rerank_mode = RerankMode::Nested8; gc.threads = 4;
+
+    std::vector<Candidate> r_ref, r_heap, r_mmap, r_v4, r_v3;
+    const auto m_ref = g.search_batch(ds.queries, gc, r_ref, nullptr, nullptr);
+
+    HubGraphIndex g_heap, g_mmap, g_v4, g_v3;
+    g_heap.load_index(p_v5, false);
+    g_mmap.load_index(p_v5, true);
+    check_true(g_heap.loaded_format_version() == HubGraphIndex::kFormatVersionV500, "Expected v500");
+    check_true(!g_heap.is_mmapped(), "Heap load unexpectedly mmapped");
+    check_true(g_mmap.loaded_format_version() == HubGraphIndex::kFormatVersionV500, "Expected v500 mmap");
+    check_true(g_mmap.is_mmapped(), "mmap=true did not map file");
+
+    const auto m_heap = g_heap.search_batch(ds.queries, gc, r_heap, nullptr, nullptr);
+    const auto m_mmap = g_mmap.search_batch(ds.queries, gc, r_mmap, nullptr, nullptr);
+    check_true(m_heap.checksum == m_ref.checksum, "BSTRv500 heap checksum mismatch");
+    check_true(m_mmap.checksum == m_ref.checksum, "BSTRv500 mmap checksum mismatch");
+
+    g_v4.load_index(p_v4, false);
+    g_v3.load_index(p_v3, false);
+    check_true(g_v4.loaded_format_version() == HubGraphIndex::kFormatVersionV400, "Expected v400");
+    check_true(g_v3.loaded_format_version() == HubGraphIndex::kFormatVersionV310, "Expected v310");
+    (void)g_v4.search_batch(ds.queries, gc, r_v4, nullptr, nullptr);
+    gc.rerank_k = 0; gc.rerank_mode = RerankMode::None;
+    (void)g_v3.search_batch(ds.queries, gc, r_v3, nullptr, nullptr);
+
+    // Hostile truncated & corrupt BSTRv500 rejection.
+    std::vector<uint8_t> good_bytes;
+    {
+        std::ifstream ifs(p_v5, std::ios::binary | std::ios::ate);
+        const auto sz = static_cast<size_t>(ifs.tellg());
+        ifs.seekg(0, std::ios::beg);
+        good_bytes.resize(sz);
+        ifs.read(reinterpret_cast<char*>(good_bytes.data()), static_cast<std::streamsize>(sz));
+    }
+    auto expect_bad = [&](const std::vector<uint8_t>& buf, const char* msg) {
+        {
+            std::ofstream ofs(p_bad, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+        }
+        bool threw = false;
+        try {
+            HubGraphIndex bad;
+            bad.load_index(p_bad, true);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        check_true(threw, msg);
+    };
+    expect_bad(std::vector<uint8_t>(good_bytes.begin(), good_bytes.begin() + 64), "Truncated BSTRv500 accepted");
+    {
+        auto b = good_bytes;
+        b[b.size() - 1] ^= 0xFFU;
+        expect_bad(b, "Corrupted BSTRv500 payload accepted");
+    }
+
+    std::remove(p_v5.c_str());
+    std::remove(p_v4.c_str());
+    std::remove(p_v3.c_str());
+    std::remove(p_bad.c_str());
+    std::cout << "  BSTRv500(heap+mmap)=PASS  BSTRv400=PASS  BSTRv310=PASS  fuzz=PASS\n";
+    std::cout << "  PASS (Zero-copy mmap + backward compat + hostile rejection verified)\n";
+}
+
+static void test_c_api_v5_hostile_and_roundtrip() {
+    std::cout << "[TEST 31] C-ABI v5.0 APIs (metric, filtered, dynamic, mmap) & hostile inputs...\n";
+    check_true(bs_create_ex(64, 0, "pipnn", "auto", 4, 2.2f, "bogus") == nullptr,
+               "Invalid metric accepted");
+
+    bs_index_t* empty = bs_create_ex(64, 0, "pipnn", "auto", 4, 2.2f, "cosine");
+    check_true(empty != nullptr, bs_last_error());
+    uint64_t live = 999;
+    check_true(bs_live_count(empty, &live) != 0, "bs_live_count before fit accepted");
+    check_true(bs_add(empty, nullptr, 1, nullptr) != 0, "bs_add before fit accepted");
+    check_true(bs_remove(empty, nullptr, 1) != 0, "bs_remove before fit accepted");
+    check_true(bs_compact(empty, 1) != 0, "bs_compact before fit accepted");
+    bs_destroy(empty);
+
+    constexpr size_t N = 256;
+    constexpr size_t D = 64;
+    constexpr size_t Q = 12;
+    constexpr size_t K = 5;
+    std::mt19937 rng(31311U);
+    std::normal_distribution<float> gauss(0.0f, 1.0f);
+    std::vector<float> xb(N * D), xadd(16 * D), xq(Q * D);
+    for (float& v : xb) v = gauss(rng);
+    for (float& v : xadd) v = gauss(rng);
+    for (float& v : xq) v = gauss(rng);
+
+    bs_index_t* idx = bs_create_ex(static_cast<int>(D), 0, "pipnn", "auto", 4, 2.2f, "cosine");
+    check_true(idx != nullptr, bs_last_error());
+    check_true(bs_fit(idx, xb.data(), N, 2) == 0, bs_last_error());
+    check_true(bs_live_count(idx, &live) == 0 && live == N, "bs_live_count mismatch");
+
+    // Hostile NaN add & OOB remove & null filtered mask.
+    std::vector<float> bad_add = xadd;
+    bad_add[3] = std::numeric_limits<float>::quiet_NaN();
+    check_true(bs_add(idx, bad_add.data(), 16, nullptr) != 0, "NaN bs_add accepted");
+    uint64_t oob = 999999ULL;
+    check_true(bs_remove(idx, &oob, 1) != 0, "OOB bs_remove accepted");
+    std::vector<uint32_t> ids(Q * K);
+    std::vector<float> dists(Q * K);
+    check_true(bs_search_filtered(idx, xq.data(), Q, K, 64, 16, "auto", 1, 2,
+                                  nullptr, 4, ids.data(), dists.data()) != 0,
+               "null bitset with words>0 accepted");
+
+    // Valid add + remove + filtered search + compact + save + mmap load.
+    uint64_t start_id = 0;
+    check_true(bs_add(idx, xadd.data(), 16, &start_id) == 0 && start_id == N, bs_last_error());
+    check_true(bs_live_count(idx, &live) == 0 && live == N + 16, "live_count after add");
+    const uint64_t del[2] = {3ULL, N + 1ULL};
+    check_true(bs_remove(idx, del, 2) == 0, bs_last_error());
+    check_true(bs_live_count(idx, &live) == 0 && live == N + 14, "live_count after remove");
+
+    const size_t words = ((N + 16) + 63U) / 64U;
+    std::vector<uint64_t> mask(words, ~0ULL);
+    check_true(bs_search_filtered(idx, xq.data(), Q, K, 64, 16, "auto", 1, 2,
+                                  mask.data(), words, ids.data(), dists.data()) == 0, bs_last_error());
+    for (uint32_t id : ids) {
+        check_true(id != 3U && id != static_cast<uint32_t>(N + 1), "Deleted ID leaked in C-ABI filtered search");
+    }
+
+    check_true(bs_compact(idx, 2) == 0, bs_last_error());
+    const std::string p = "/tmp/bitstrata_v50_capi_mmap.bstr";
+    check_true(bs_save(idx, p.c_str()) == 0, bs_last_error());
+
+    bs_index_t* loaded = bs_create_ex(static_cast<int>(D), 0, "pipnn", "auto", 4, 2.2f, "cosine");
+    check_true(bs_load_mmap(loaded, p.c_str(), nullptr, 0, 1) == 0, bs_last_error());
+    check_true(bs_search(loaded, xq.data(), Q, K, 64, 16, "auto", 1, 2,
+                         ids.data(), dists.data()) == 0, bs_last_error());
+    std::remove(p.c_str());
+
+    bs_destroy(loaded);
+    bs_destroy(idx);
+    std::cout << "  PASS (C-ABI v5.0 lifecycle, hostile inputs & mmap round-trip verified)\n";
+}
+
+static void test_static_l2_hotloop_sanity() {
+    std::cout << "[TEST 32] Unfiltered static L2 hot-loop zero-regression sanity...\n";
+    SyntheticConfig sc;
+    sc.num_base = 2048;
+    sc.num_queries = 64;
+    sc.dim = 128;
+    sc.num_clusters = 16;
+    sc.cluster_spread = 1.0f;
+    sc.intra_std = 0.65f;
+    sc.anisotropy_ratio = 5.0f;
+    sc.seed = 32321U;
+    const auto ds = generate_clustered_anisotropic(sc);
+    const auto gt = compute_exact_gt(ds.base, ds.queries, 10);
+
+    HubGraphConfig hc;
+    hc.R = 32; hc.L_build = 80; hc.builder = BuilderKind::PiPNN;
+    hc.build_nested8 = true; hc.build_threads = 4;
+    HubGraphIndex g;
+    (void)g.build(ds.base.data.data(), ds.base.count, sc.dim, hc);
+    check_true(!g.has_dynamic() && !g.has_deletes(), "Static L2 path not active");
+
+    GraphSearchConfig gc;
+    gc.k = 10; gc.ef_min = 64; gc.ef_max = 128; gc.patience = 24;
+    gc.adaptive_ef = false; gc.rerank_k = 32; gc.rerank_mode = RerankMode::Fp32;
+    std::vector<Candidate> r1, r4;
+    gc.threads = 1;
+    const auto m1 = g.search_batch(ds.queries, gc, r1, &gt, ds.base.data.data());
+    gc.threads = 4;
+    const auto m4 = g.search_batch(ds.queries, gc, r4, &gt, ds.base.data.data());
+    check_true(m1.checksum == m4.checksum, "Static L2 1T != 4T");
+    check_true(m4.recall_at_k >= 0.97, "Static L2 R@10 < 0.97");
+    check_true(std::isfinite(m4.qps) && m4.qps > 0.0, "Static L2 QPS invalid");
+
+    std::cout << "  Static L2: R@10=" << std::fixed << std::setprecision(4) << m4.recall_at_k
+              << "  QPS(4T)=" << std::setprecision(1) << m4.qps << "  1T==4T=PASS\n";
+    std::cout << "  PASS (Static <false, false> L2 hot-loop sanity verified)\n";
+}
+
 int main() {
-    std::cout << "=== BitStrata v4.2 (v1.1.1) Verification Suite ===\n";
+    std::cout << "=== BitStrata v5.0 (v2.0.0) Verification Suite ===\n";
     test_fht_kac_orthogonality();
     test_kernel_bit_exactness();
     test_ex3_packing_and_msb_consistency();
@@ -1722,11 +2365,19 @@ int main() {
     test_corrupt_bstr_fuzzing();
     test_l1_visited_wraparound_and_high_ef();
     test_c_api_hostile_lifecycle_abuse();
+    test_native_cosine_metric();
+    test_native_ip_mips_metric();
+    test_vertex_reordering_determinism();
+    test_filtered_anns_selectivity_sweep();
+    test_dynamic_add_remove_compact();
+    test_bstrv500_mmap_and_legacy_compat();
+    test_c_api_v5_hostile_and_roundtrip();
+    test_static_l2_hotloop_sanity();
 
     if (g_failures > 0) {
         std::cerr << "\nFAILED with " << g_failures << " failure(s).\n";
         return 1;
     }
-    std::cout << "\nALL 24 VERIFICATION SUITES PASSED (0 failures).\n";
+    std::cout << "\nALL 32 VERIFICATION SUITES PASSED (0 failures).\n";
     return 0;
 }

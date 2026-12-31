@@ -9,6 +9,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -23,6 +24,7 @@
 #include "progressive_scanner.hpp"
 #include "rabitq_codec.hpp"
 #include "simd_kernels.hpp"
+#include "v5_format.hpp"
 
 #if defined(__AVX512F__) || defined(__AVX512BW__) || defined(__AVX512VL__) || defined(__AVX512VPOPCNTDQ__) || defined(__AVX512VNNI__) || defined(__AVX2__)
 #include <immintrin.h>
@@ -205,6 +207,24 @@ struct LegacyHubGraphConfigV31 {
     uint64_t quant_seed = 0xA5A55A5AF00DBABEU;
 };
 
+// Exact v4.0–v4.2 serialized HubGraphConfig layout for byte-compatible BSTRv400 loading.
+struct LegacyHubGraphConfigV40 {
+    uint32_t R = 0;
+    uint32_t L_build = 100;
+    float alpha_pass1 = 1.0f;
+    float alpha_pass2 = 1.2f;
+    float hub_ratio = 0.15f;
+    uint32_t seed = 42U;
+    uint32_t build_threads = 0;
+    bool use_optimal_clipping = true;
+    float eps_data = 1.9f;
+    float eps_query = 2.5f;
+    uint64_t quant_seed = 0xA5A55A5AF00DBABEU;
+    BuilderKind builder = BuilderKind::PiPNN;
+    bool build_nested8 = true;
+    uint32_t polish_l = 0;
+};
+
 struct HubGraphConfig {
     uint32_t R = 0;  // 0 = auto (32 for D_pad <= 256, 48 for D_pad >= 512)
     uint32_t L_build = 100;
@@ -220,6 +240,8 @@ struct HubGraphConfig {
     BuilderKind builder = BuilderKind::PiPNN;
     bool build_nested8 = true;
     uint32_t polish_l = 0;
+    Metric metric = Metric::L2;
+    bool enable_reordering = true;
 };
 
 struct HubIndexMemory {
@@ -236,7 +258,7 @@ struct HubIndexMemory {
     size_t num_cold = 0;
 };
 
-// Hot Hub metadata block (640 B = 10 cache lines per hub, 64-byte aligned, unchanged for BSTRv310).
+// Hot Hub metadata block (640 B = 10 cache lines per hub, 64-byte aligned, unchanged for BSTRv310/v400/v500).
 struct alignas(64) HubMetaBlock {
     uint32_t neighbor_ids[32]{};
     float f_add[32]{};
@@ -331,33 +353,42 @@ struct alignas(64) GraphQueryWorkspace {
     AlignedBuffer<int8_t> q_i8;
     AlignedBuffer<uint64_t> q_planes;
     AlignedBuffer<uint8_t> lut_fastscan;
+    AlignedBuffer<float> q_internal;
     L1VisitedSet visited;
 
     alignas(64) int32_t s_int[32];
     alignas(64) uint32_t nbr_buf[64];
     alignas(64) uint32_t unvis_buf[64];
     alignas(64) uint32_t surv_ids[64];
+    alignas(64) uint32_t tunnel_buf[64];
+    alignas(64) uint32_t tunnel_nbr[64];
     alignas(64) BeamEntry beam[kMaxEf];
     alignas(64) Candidate topk[kMaxK];
 
-    void init(size_t num_vectors, size_t d_pad, size_t num_words, size_t num_groups4, uint32_t b_q) {
+    void init(size_t num_vectors, size_t d_pad, size_t num_words, size_t num_groups4,
+              uint32_t b_q, size_t internal_dim = 0) {
         q_rot.allocate(d_pad);
         q_u.allocate(d_pad);
         q_i8.allocate(d_pad);
         q_planes.allocate(static_cast<size_t>(b_q) * num_words);
         lut_fastscan.allocate(num_groups4 * 16);
+        q_internal.allocate(std::max<size_t>(d_pad, internal_dim));
         visited.init(num_vectors);
         std::memset(s_int, 0, sizeof(s_int));
         std::memset(nbr_buf, 0, sizeof(nbr_buf));
         std::memset(unvis_buf, 0, sizeof(unvis_buf));
         std::memset(surv_ids, 0, sizeof(surv_ids));
+        std::memset(tunnel_buf, 0, sizeof(tunnel_buf));
+        std::memset(tunnel_nbr, 0, sizeof(tunnel_nbr));
     }
 };
 
 class HubGraphIndex {
 public:
+    static constexpr char kMagicV500[8] = {'B', 'S', 'T', 'R', 'v', '5', '0', '0'};
     static constexpr char kMagicV400[8] = {'B', 'S', 'T', 'R', 'v', '4', '0', '0'};
     static constexpr char kMagicV310[8] = {'B', 'S', 'T', 'R', 'v', '3', '1', '0'};
+    static constexpr uint32_t kFormatVersionV500 = 50U;
     static constexpr uint32_t kFormatVersionV400 = 40U;
     static constexpr uint32_t kFormatVersionV310 = 31U;
     static constexpr uint32_t kTurboSlicePrefixDims = 256U;
@@ -375,7 +406,7 @@ public:
         if (dim > (1ULL << 20)) {
             throw std::invalid_argument("HubGraphIndex::build exceeds max supported dimension");
         }
-        if (num_vectors > static_cast<size_t>(-1) / dim) {
+        if (num_vectors > static_cast<size_t>(-1) / (dim + 1)) {
             throw std::overflow_error("HubGraphIndex::build input size overflow");
         }
         const size_t total_floats = num_vectors * dim;
@@ -384,13 +415,50 @@ public:
                 throw std::invalid_argument("HubGraphIndex::build rejected NaN/Inf input value");
             }
         }
+        std::vector<uint64_t> seq_ids(num_vectors);
+        std::iota(seq_ids.begin(), seq_ids.end(), uint64_t{0});
+        return build_with_ext_ids(base_f32, seq_ids.data(), num_vectors, dim, cfg_in, num_vectors);
+    }
+
+    // Internal/advanced builder preserving arbitrary unique external IDs (used by compact()).
+    double build_with_ext_ids(const float* base_f32, const uint64_t* ext_id_list,
+                              size_t num_vectors, size_t dim,
+                              const HubGraphConfig& cfg_in, uint64_t next_ext_id) {
         const auto t_start = std::chrono::steady_clock::now();
+
+        // Release any prior mmap/dynamic/tombstone state cleanly.
+        mmap_region_.reset();
+        deleted_bitset_.reset();
+        delta_nodes_.clear();
+        extra_adj_.clear();
+        has_deletes_ = false;
+        has_dynamic_ = false;
+
         cfg_ = cfg_in;
+        metric_ = cfg_.metric;
         num_vectors_ = num_vectors;
         dim_ = dim;
-        loaded_format_version_ = kFormatVersionV400;
+        orig_dim_ = dim;
+        internal_dim_ = (metric_ == Metric::IP) ? (dim + 1) : dim;
+        loaded_format_version_ = kFormatVersionV500;
+        live_count_ = num_vectors;
+        next_ext_id_ = next_ext_id;
 
-        // Step 1: Encode all vectors into Plane-0 + 64B-aligned u4_nibbles (+ optional Nested8 residual).
+        if (metric_ == Metric::IP) {
+            mips_max_norm_ = compute_mips_max_norm(base_f32, num_vectors, orig_dim_);
+        } else {
+            mips_max_norm_ = 0.0f;
+        }
+
+        // Step 1: Transform base vectors into internal metric space.
+        AlignedBuffer<float> transformed(num_vectors * internal_dim_);
+        for (size_t i = 0; i < num_vectors; ++i) {
+            transform_vector_to_internal(
+                base_f32 + i * orig_dim_, orig_dim_, metric_, mips_max_norm_,
+                false, transformed.data() + i * internal_dim_);
+        }
+
+        // Step 2: Initial RaBitQ encoding to construct the graph topology.
         RaBitQParams qp;
         qp.eps_data = cfg_.eps_data;
         qp.eps_query = cfg_.eps_query;
@@ -398,7 +466,7 @@ public:
         qp.use_optimal_clipping = cfg_.use_optimal_clipping;
         qp.build_fastscan_layout = false;
         qp.build_ex3_layout = false;
-        codec_.build(base_f32, num_vectors, dim, qp, cfg_.build_nested8);
+        codec_.build(transformed.data(), num_vectors, internal_dim_, qp, cfg_.build_nested8);
 
         const size_t d_pad = codec_.d_pad();
         d_prefix_ = (d_pad >= 512) ? std::min<size_t>(kTurboSlicePrefixDims, d_pad) : 0U;
@@ -414,7 +482,7 @@ public:
         }
         effective_R_ = cfg_.R;
 
-        // Step 2: Medoid entry point (node closest to dataset centroid).
+        // Medoid entry point (node closest to dataset centroid).
         ep_ = 0;
         float best_c_dist = codec_.f_add(0);
         for (size_t id = 1; id < num_vectors; ++id) {
@@ -429,10 +497,11 @@ public:
                                        ? cfg_.build_threads
                                        : std::min<uint32_t>(8U, std::max<uint32_t>(1U, std::thread::hardware_concurrency()));
 
-        // Step 3: Build graph using PiPNN (default) or Vamana (for A/B comparisons).
+        // Step 3: Build graph using PiPNN (default) or Vamana.
+        std::vector<uint32_t> pipnn_order;
         std::vector<std::vector<uint32_t>> adj;
         if (cfg_.builder == BuilderKind::PiPNN) {
-            adj = build_pipnn_graph(n_threads, d_pad);
+            adj = build_pipnn_graph(n_threads, d_pad, &pipnn_order);
             if (cfg_.polish_l > 0) {
                 run_vamana_pass(adj, cfg_.polish_l, cfg_.alpha_pass2, n_threads, d_pad);
             }
@@ -440,216 +509,759 @@ public:
             adj = build_vamana_graph(n_threads, d_pad);
         }
 
-        // Step 4: Hub-Selective Partial Co-Location.
-        // High-D (D_pad >= 512): omit duplicated hub_words_ / hub_fastscan_ so HubColC stays compact
-        // and aligns with TurboSlice prefix scoring directly from u4_nibbles.
-        // Also never truncate edges when deg > 32 (keep overflow nodes in compressed CSR).
-        std::vector<uint32_t> indeg(num_vectors, 0);
-        for (size_t u = 0; u < num_vectors; ++u) {
-            for (uint32_t nb : adj[u]) {
-                ++indeg[nb];
-            }
-        }
-
-        std::vector<uint32_t> order(num_vectors);
-        std::iota(order.begin(), order.end(), 0U);
-        std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
-            if (indeg[a] != indeg[b]) return indeg[a] > indeg[b];
-            return a < b;
-        });
-
-        const float clamped_ratio = std::clamp(cfg_.hub_ratio, 0.0f, 1.0f);
-        const size_t target_hubs = std::min(
-            num_vectors, static_cast<size_t>(std::llround(static_cast<double>(num_vectors) * clamped_ratio)));
-
-        hub_slot_.allocate(num_vectors);
-        for (size_t id = 0; id < num_vectors; ++id) {
-            hub_slot_[id] = -1;
-        }
-
-        std::vector<uint32_t> chosen_hubs;
-        chosen_hubs.reserve(target_hubs);
-        for (size_t i = 0; i < num_vectors && chosen_hubs.size() < target_hubs; ++i) {
-            const uint32_t v = order[i];
-            if (adj[v].size() <= 32U) {
-                chosen_hubs.push_back(v);
-            }
-        }
-        num_hubs_ = chosen_hubs.size();
-        hub_meta_.allocate(num_hubs_);
-
-        const size_t num_words = codec_.num_words();
-        const size_t num_groups4 = codec_.num_groups4();
-        if (hub_uses_turboslice_) {
-            hub_fastscan_.reset();
-            hub_words_.reset();
-        } else if (hub_kernel_ == KernelKind::Split256) {
-            hub_fastscan_.allocate(num_hubs_ * num_groups4 * 16);
-            hub_words_.reset();
-        } else {
-            hub_words_.allocate(num_hubs_ * 32 * num_words);
-            hub_fastscan_.reset();
-        }
-
-        for (size_t h = 0; h < num_hubs_; ++h) {
-            const uint32_t v = chosen_hubs[h];
-            hub_slot_[v] = static_cast<int32_t>(h);
-
-            HubMetaBlock& hm = hub_meta_[h];
-            const auto& nbrs = adj[v];
-            const uint32_t deg = static_cast<uint32_t>(std::min<size_t>(nbrs.size(), 32));
-            hm.valid_deg = static_cast<uint8_t>(deg);
-
-            for (uint32_t lane = 0; lane < deg; ++lane) {
-                const uint32_t nb = nbrs[lane];
-                hm.neighbor_ids[lane] = nb;
-                hm.f_add[lane] = codec_.f_add(nb);
-                hm.f_rescale[lane] = codec_.f_rescale(nb);
-                hm.f_error_base[lane] = codec_.f_error_base(nb);
-                hm.popcnt_b[lane] = codec_.popcnt_b(nb);
-
-                if (!hub_uses_turboslice_) {
-                    const uint64_t* src_w = codec_.vec_words(nb);
-                    if (hub_kernel_ == KernelKind::Split256) {
-                        uint8_t* blk_fs = hub_fastscan_.data() + h * num_groups4 * 16;
-                        const bool is_high = (lane >= 16);
-                        const size_t byte_off = is_high ? (lane - 16) : lane;
-                        const uint32_t shift = is_high ? 4U : 0U;
-                        for (size_t g = 0; g < num_groups4; ++g) {
-                            const size_t bi = g * 4;
-                            const uint64_t w = src_w[bi >> 6];
-                            const uint32_t bit_off = static_cast<uint32_t>(bi & 63);
-                            const uint8_t nib = static_cast<uint8_t>((w >> bit_off) & 0x0FULL);
-                            blk_fs[g * 16 + byte_off] |= static_cast<uint8_t>(nib << shift);
+        // Step 4 (Pillar 2): Cache-Aware Vertex Reordering.
+        // Permute all internal arrays (RaBitQ codes, Nested8, TurboSlice, hubs, CSR) into
+        // contiguous spatial-locality order; translate internal_id -> ext_ids_ ONLY at Top-K output.
+        std::vector<uint32_t> perm(num_vectors);
+        std::vector<uint32_t> inv_perm(num_vectors);
+        if (cfg_.enable_reordering && num_vectors > 1) {
+            if (cfg_.builder == BuilderKind::PiPNN && pipnn_order.size() == num_vectors) {
+                perm = std::move(pipnn_order);
+            } else {
+                // Deterministic BFS from medoid ep_ for Vamana (neighbors sorted ascending).
+                std::vector<uint8_t> seen(num_vectors, 0);
+                std::vector<uint32_t> bfs;
+                bfs.reserve(num_vectors);
+                std::vector<uint32_t> tmp_nbrs;
+                seen[ep_] = 1;
+                bfs.push_back(ep_);
+                size_t head = 0;
+                while (head < bfs.size()) {
+                    const uint32_t u = bfs[head++];
+                    tmp_nbrs = adj[u];
+                    std::sort(tmp_nbrs.begin(), tmp_nbrs.end());
+                    for (uint32_t nb : tmp_nbrs) {
+                        if (!seen[nb]) {
+                            seen[nb] = 1;
+                            bfs.push_back(nb);
                         }
-                    } else {
-                        uint64_t* dst_w = hub_words_.data() + (h * 32 + lane) * num_words;
-                        std::memcpy(dst_w, src_w, num_words * sizeof(uint64_t));
                     }
                 }
+                for (uint32_t u = 0; u < static_cast<uint32_t>(num_vectors); ++u) {
+                    if (!seen[u]) bfs.push_back(u);
+                }
+                perm = std::move(bfs);
             }
-            for (uint32_t lane = deg; lane < 32; ++lane) {
-                hm.neighbor_ids[lane] = std::numeric_limits<uint32_t>::max();
+            for (uint32_t new_id = 0; new_id < static_cast<uint32_t>(num_vectors); ++new_id) {
+                inv_perm[perm[new_id]] = new_id;
+            }
+            reordered_ = true;
+        } else {
+            std::iota(perm.begin(), perm.end(), 0U);
+            std::iota(inv_perm.begin(), inv_perm.end(), 0U);
+            reordered_ = false;
+        }
+
+        // Rebuild RaBitQ directly in permuted order so codes, Nested8 & TurboSlice are contiguous.
+        if (reordered_) {
+            std::vector<size_t> keep_ids(num_vectors);
+            for (size_t new_id = 0; new_id < num_vectors; ++new_id) {
+                keep_ids[new_id] = static_cast<size_t>(perm[new_id]);
+            }
+            RaBitQIndex permuted_codec;
+            permuted_codec.compact_from(codec_, keep_ids.data(), num_vectors);
+            codec_ = std::move(permuted_codec);
+
+            std::vector<std::vector<uint32_t>> adj_new(num_vectors);
+            for (size_t old_u = 0; old_u < num_vectors; ++old_u) {
+                const uint32_t new_u = inv_perm[old_u];
+                adj_new[new_u].reserve(adj[old_u].size());
+                for (uint32_t nb : adj[old_u]) {
+                    adj_new[new_u].push_back(inv_perm[nb]);
+                }
+            }
+            adj = std::move(adj_new);
+            ep_ = inv_perm[ep_];
+        }
+
+        // Populate external <-> internal ID mapping tables.
+        ext_ids_.allocate(num_vectors);
+        ext_to_int_.allocate(static_cast<size_t>(next_ext_id));
+        for (size_t e = 0; e < static_cast<size_t>(next_ext_id); ++e) {
+            ext_to_int_[e] = kInvalidId;
+        }
+        for (size_t new_id = 0; new_id < num_vectors; ++new_id) {
+            const uint64_t eid = ext_id_list[perm[new_id]];
+            ext_ids_[new_id] = eid;
+            if (eid < next_ext_id) {
+                ext_to_int_[static_cast<size_t>(eid)] = static_cast<uint32_t>(new_id);
             }
         }
 
-        std::vector<std::vector<uint32_t>> cold_adj(num_vectors);
-        for (size_t u = 0; u < num_vectors; ++u) {
-            if (hub_slot_[u] < 0) {
-                cold_adj[u] = adj[u];
-            }
-        }
-        csr_.build(cold_adj);
+        // Step 5: Hub-Selective Partial Co-Location + Compressed CSR on permuted graph.
+        build_hubs_and_csr(adj);
 
         const auto t_end = std::chrono::steady_clock::now();
         build_seconds_ = std::chrono::duration<double>(t_end - t_start).count();
         return build_seconds_;
     }
 
-    // Save in BitStrata v4.0 ("BSTRv400") format.
-    void save_index(const std::string& path) const {
+    // ========================================================================
+    // Pillar 4: Dynamic Online Updates (add / remove / compact)
+    // ========================================================================
+
+    // Add count new vectors (shape: count x orig_dim_).
+    // Returns starting external ID assigned to the newly added batch.
+    // If Metric::IP encounters a vector with norm > mips_max_norm_ and optional_base_raw is provided,
+    // transparently expands M and rebuilds to preserve exact MIPS ordering.
+    uint64_t add(const float* x_new, size_t count, const float* optional_base_raw = nullptr) {
+        if (num_vectors_ == 0 && !has_dynamic_) {
+            throw std::runtime_error("Cannot add to an uninitialized index; call build() first");
+        }
+        if (x_new == nullptr || count == 0) {
+            throw std::invalid_argument("HubGraphIndex::add requires non-null data and count > 0");
+        }
+        if (count > static_cast<size_t>(-1) / orig_dim_) {
+            throw std::overflow_error("HubGraphIndex::add size overflow");
+        }
+        const size_t total_floats = count * orig_dim_;
+        for (size_t i = 0; i < total_floats; ++i) {
+            if (!std::isfinite(x_new[i])) {
+                throw std::invalid_argument("HubGraphIndex::add rejected NaN/Inf input value");
+            }
+        }
+        if (next_ext_id_ + count > static_cast<uint64_t>(0x7FFFFFFFU)) {
+            throw std::overflow_error("HubGraphIndex::add exceeds max 31-bit external ID count");
+        }
+
+        // Check MIPS norm expansion for IP metric.
+        if (metric_ == Metric::IP) {
+            float batch_max = 0.0f;
+            for (size_t i = 0; i < count; ++i) {
+                const float nrm = compute_vec_norm(x_new + i * orig_dim_, orig_dim_);
+                if (nrm > batch_max) batch_max = nrm;
+            }
+            if (batch_max > mips_max_norm_) {
+                if (optional_base_raw != nullptr) {
+                    // Build combined exact dataset preserving live IDs, then rebuild cleanly.
+                    std::vector<uint64_t> live_eids;
+                    std::vector<float> live_vecs;
+                    live_eids.reserve(live_count_ + count);
+                    live_vecs.reserve((live_count_ + count) * orig_dim_);
+                    for (size_t nid = 0; nid < num_vectors_; ++nid) {
+                        if (!is_base_deleted(static_cast<uint32_t>(nid))) {
+                            const uint64_t eid = ext_ids_[nid];
+                            live_eids.push_back(eid);
+                            const float* row = optional_base_raw + static_cast<size_t>(eid) * orig_dim_;
+                            live_vecs.insert(live_vecs.end(), row, row + orig_dim_);
+                        }
+                    }
+                    for (const auto& dn : delta_nodes_) {
+                        if (!dn.deleted) {
+                            live_eids.push_back(dn.ext_id);
+                            live_vecs.insert(live_vecs.end(), dn.raw_orig.begin(), dn.raw_orig.end());
+                        }
+                    }
+                    const uint64_t start_eid = next_ext_id_;
+                    for (size_t i = 0; i < count; ++i) {
+                        live_eids.push_back(start_eid + i);
+                        const float* row = x_new + i * orig_dim_;
+                        live_vecs.insert(live_vecs.end(), row, row + orig_dim_);
+                    }
+                    const uint64_t new_next = start_eid + count;
+                    HubGraphConfig hc = cfg_;
+                    hc.metric = metric_;
+                    (void)build_with_ext_ids(live_vecs.data(), live_eids.data(),
+                                             live_eids.size(), orig_dim_, hc, new_next);
+                    return start_eid;
+                }
+                mips_max_norm_ = batch_max * 1.05f;
+            }
+        }
+
+        ensure_mutable_overlay();
+        const uint64_t start_eid = next_ext_id_;
+        const size_t old_ext_cap = ext_to_int_.size();
+        const size_t new_ext_cap = static_cast<size_t>(next_ext_id_ + count);
+        AlignedBuffer<uint32_t> new_map(new_ext_cap);
+        if (old_ext_cap > 0) {
+            std::memcpy(new_map.data(), ext_to_int_.data(), old_ext_cap * sizeof(uint32_t));
+        }
+        for (size_t i = old_ext_cap; i < new_ext_cap; ++i) {
+            new_map[i] = kInvalidId;
+        }
+        ext_to_int_ = std::move(new_map);
+
+        GraphQueryWorkspace ws;
+        ws.init(std::max<size_t>(1, num_vectors_), codec_.d_pad(),
+                codec_.num_words(), codec_.num_groups4(), 4U, internal_dim_);
+
+        const uint32_t link_ef = std::max<uint32_t>(64U, effective_R_ * 2U);
+        const uint32_t R = effective_R_;
+        std::vector<Candidate> found(std::min<uint32_t>(link_ef, static_cast<uint32_t>(GraphQueryWorkspace::kMaxK)));
+        std::vector<float> q_int(internal_dim_);
+
+        for (size_t i = 0; i < count; ++i) {
+            const float* raw = x_new + i * orig_dim_;
+            const uint64_t eid = next_ext_id_++;
+            const uint32_t d_idx = static_cast<uint32_t>(delta_nodes_.size());
+            const uint32_t unified_id = static_cast<uint32_t>(num_vectors_) + d_idx;
+
+            DeltaNode dn;
+            dn.ext_id = eid;
+            dn.deleted = false;
+            dn.raw_orig.assign(raw, raw + orig_dim_);
+            dn.vec_internal.resize(internal_dim_);
+            transform_vector_to_internal(raw, orig_dim_, metric_, mips_max_norm_,
+                                         false, dn.vec_internal.data());
+
+            // Find candidate neighbors in existing base + delta graph (unified IDs).
+            GraphSearchConfig sc;
+            sc.k = static_cast<uint32_t>(found.size());
+            sc.ef_min = link_ef;
+            sc.ef_max = link_ef;
+            sc.adaptive_ef = false;
+            sc.rerank_k = 0;
+            sc.rerank_mode = RerankMode::None;
+            sc.b_q = 4;
+
+            std::memcpy(q_int.data(), dn.vec_internal.data(), internal_dim_ * sizeof(float));
+            // Collect internal unified IDs (base + live delta).
+            const size_t cand_n = search_for_link(raw, dn.vec_internal.data(), sc, ws, found.data());
+            dn.adj.reserve(R);
+            for (size_t j = 0; j < cand_n && dn.adj.size() < R; ++j) {
+                const uint32_t nb = found[j].id;
+                if (nb == unified_id || nb == kInvalidId) continue;
+                if (std::find(dn.adj.begin(), dn.adj.end(), nb) == dn.adj.end()) {
+                    dn.adj.push_back(nb);
+                }
+            }
+
+            // Append delta node first so reverse edges can reference unified_id.
+            delta_nodes_.push_back(std::move(dn));
+            ext_to_int_[static_cast<size_t>(eid)] = unified_id;
+            has_dynamic_ = true;
+            ++live_count_;
+
+            // Wire bounded reverse edges into surviving neighbors for graph reachability.
+            const auto& fwd = delta_nodes_.back().adj;
+            for (uint32_t nb : fwd) {
+                add_overlay_edge(nb, unified_id, R);
+            }
+        }
+        return start_eid;
+    }
+
+    // Mark external IDs as deleted and perform MERIT-style local neighborhood repair.
+    // Throws std::out_of_range BEFORE mutating state if any ext_id is invalid (>= next_ext_id_).
+    size_t remove(const uint64_t* ext_id_list, size_t count) {
+        if (ext_id_list == nullptr || count == 0) {
+            return 0;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            if (ext_id_list[i] >= next_ext_id_) {
+                throw std::out_of_range("HubGraphIndex::remove external ID out of range");
+            }
+        }
+
+        ensure_mutable_overlay();
+        if (deleted_bitset_.empty()) {
+            const size_t words = (num_vectors_ + 63U) / 64U;
+            deleted_bitset_.allocate(words);
+        }
+
+        size_t removed_now = 0;
+        const uint32_t R = effective_R_;
+        std::vector<uint32_t> surv_nbrs;
+        uint32_t csr_tmp[64];
+
+        for (size_t i = 0; i < count; ++i) {
+            const uint64_t eid = ext_id_list[i];
+            const uint32_t uid = ext_to_int_[static_cast<size_t>(eid)];
+            if (uid == kInvalidId) {
+                continue;  // already compacted out or never existed
+            }
+
+            if (uid < static_cast<uint32_t>(num_vectors_)) {
+                if (is_base_deleted(uid)) {
+                    continue;  // idempotent double remove
+                }
+                deleted_bitset_[uid >> 6] |= (uint64_t{1} << (uid & 63U));
+                has_deletes_ = true;
+            } else {
+                const size_t d_idx = static_cast<size_t>(uid) - num_vectors_;
+                if (d_idx >= delta_nodes_.size() || delta_nodes_[d_idx].deleted) {
+                    continue;
+                }
+                delta_nodes_[d_idx].deleted = true;
+            }
+            if (live_count_ > 0) --live_count_;
+            ++removed_now;
+
+            // MERIT-style local neighborhood repair: stitch surviving neighbors locally
+            // so connectivity and recall survive sustained deletion churn.
+            surv_nbrs.clear();
+            gather_unified_neighbors(uid, csr_tmp, surv_nbrs);
+            // Keep only live surviving neighbors.
+            surv_nbrs.erase(
+                std::remove_if(surv_nbrs.begin(), surv_nbrs.end(),
+                               [&](uint32_t nb) { return nb == uid || is_unified_deleted(nb); }),
+                surv_nbrs.end());
+            std::sort(surv_nbrs.begin(), surv_nbrs.end());
+            surv_nbrs.erase(std::unique(surv_nbrs.begin(), surv_nbrs.end()), surv_nbrs.end());
+
+            const size_t m = std::min<size_t>(surv_nbrs.size(), 16U);
+            for (size_t a = 0; a < m; ++a) {
+                // Connect ring + chord bridges between surviving neighbors (bounded degree).
+                const uint32_t u = surv_nbrs[a];
+                const uint32_t v1 = surv_nbrs[(a + 1U) % m];
+                if (u != v1) add_overlay_edge(u, v1, R);
+                if (m >= 4U) {
+                    const uint32_t v2 = surv_nbrs[(a + m / 2U) % m];
+                    if (u != v2 && v2 != v1) add_overlay_edge(u, v2, R);
+                }
+            }
+        }
+        return removed_now;
+    }
+
+    // Rebuild clean contiguous cache-reordered graph without deleted nodes, clearing all tombstones
+    // and dynamic deltas to restore the zero-overhead <false, false> static fast path.
+    double compact(uint32_t threads = 0, const float* optional_base_raw = nullptr) {
+        if (!has_deletes_ && !has_dynamic_) {
+            return 0.0;
+        }
+        if (live_count_ == 0) {
+            mmap_region_.reset();
+            deleted_bitset_.reset();
+            delta_nodes_.clear();
+            extra_adj_.clear();
+            has_deletes_ = false;
+            has_dynamic_ = false;
+            num_vectors_ = 0;
+            num_hubs_ = 0;
+            return 0.0;
+        }
+
+        const uint32_t n_threads = (threads > 0)
+                                       ? threads
+                                       : std::min<uint32_t>(8U, std::max<uint32_t>(1U, std::thread::hardware_concurrency()));
+
+        // Fast exact rebuild when caller supplies base raw FP32 (e.g., C-ABI / Python / tests).
+        if (optional_base_raw != nullptr) {
+            std::vector<uint64_t> live_eids;
+            std::vector<float> live_vecs;
+            live_eids.reserve(live_count_);
+            live_vecs.reserve(live_count_ * orig_dim_);
+
+            for (size_t nid = 0; nid < num_vectors_; ++nid) {
+                if (!is_base_deleted(static_cast<uint32_t>(nid))) {
+                    const uint64_t eid = ext_ids_[nid];
+                    live_eids.push_back(eid);
+                    const float* row = optional_base_raw + static_cast<size_t>(eid) * orig_dim_;
+                    live_vecs.insert(live_vecs.end(), row, row + orig_dim_);
+                }
+            }
+            for (const auto& dn : delta_nodes_) {
+                if (!dn.deleted) {
+                    live_eids.push_back(dn.ext_id);
+                    live_vecs.insert(live_vecs.end(), dn.raw_orig.begin(), dn.raw_orig.end());
+                }
+            }
+
+            HubGraphConfig hc = cfg_;
+            hc.build_threads = n_threads;
+            hc.metric = metric_;
+            const uint64_t keep_next = next_ext_id_;
+            HubGraphIndex tmp;
+            const double sec = tmp.build_with_ext_ids(
+                live_vecs.data(), live_eids.data(), live_eids.size(), orig_dim_, hc, keep_next);
+            *this = std::move(tmp);
+            return sec;
+        }
+
+        // Zero-raw-FP32 compaction path (when base raw was dropped and only tombstones exist).
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!has_dynamic_) {
+            std::vector<size_t> keep_old;
+            keep_old.reserve(live_count_);
+            std::vector<uint32_t> old_to_new(num_vectors_, kInvalidId);
+            for (size_t u = 0; u < num_vectors_; ++u) {
+                if (!is_base_deleted(static_cast<uint32_t>(u))) {
+                    old_to_new[u] = static_cast<uint32_t>(keep_old.size());
+                    keep_old.push_back(u);
+                }
+            }
+            const size_t new_n = keep_old.size();
+            RaBitQIndex new_codec;
+            new_codec.compact_from(codec_, keep_old.data(), new_n);
+
+            std::vector<std::vector<uint32_t>> new_adj(new_n);
+            uint32_t csr_tmp[64];
+            std::vector<uint32_t> raw_nbrs;
+            for (size_t nid = 0; nid < new_n; ++nid) {
+                const uint32_t oid = static_cast<uint32_t>(keep_old[nid]);
+                raw_nbrs.clear();
+                gather_unified_neighbors(oid, csr_tmp, raw_nbrs);
+                for (uint32_t nb : raw_nbrs) {
+                    if (nb < num_vectors_ && old_to_new[nb] != kInvalidId && old_to_new[nb] != nid) {
+                        const uint32_t mapped = old_to_new[nb];
+                        if (std::find(new_adj[nid].begin(), new_adj[nid].end(), mapped) == new_adj[nid].end()) {
+                            new_adj[nid].push_back(mapped);
+                        }
+                    }
+                }
+                if (new_adj[nid].size() > effective_R_) {
+                    new_adj[nid].resize(effective_R_);
+                }
+            }
+
+            AlignedBuffer<uint64_t> new_ext_ids(new_n);
+            AlignedBuffer<uint32_t> new_ext_to_int(static_cast<size_t>(next_ext_id_));
+            for (size_t e = 0; e < static_cast<size_t>(next_ext_id_); ++e) {
+                new_ext_to_int[e] = kInvalidId;
+            }
+            for (size_t nid = 0; nid < new_n; ++nid) {
+                const uint64_t eid = ext_ids_[keep_old[nid]];
+                new_ext_ids[nid] = eid;
+                if (eid < next_ext_id_) {
+                    new_ext_to_int[static_cast<size_t>(eid)] = static_cast<uint32_t>(nid);
+                }
+            }
+
+            mmap_region_.reset();
+            codec_ = std::move(new_codec);
+            num_vectors_ = new_n;
+            live_count_ = new_n;
+            ext_ids_ = std::move(new_ext_ids);
+            ext_to_int_ = std::move(new_ext_to_int);
+            ep_ = (old_to_new[ep_] != kInvalidId) ? old_to_new[ep_] : 0U;
+            deleted_bitset_.reset();
+            extra_adj_.clear();
+            has_deletes_ = false;
+            has_dynamic_ = false;
+
+            ensure_connected(new_adj, effective_R_, codec_.d_pad());
+            build_hubs_and_csr(new_adj);
+            const auto t1 = std::chrono::steady_clock::now();
+            return std::chrono::duration<double>(t1 - t0).count();
+        }
+
+        // If raw base was dropped AND delta nodes exist, preserve live delta vectors by copying base
+        // surviving codes + keeping only live delta nodes (still clears all tombstones!).
+        std::vector<size_t> keep_old;
+        std::vector<uint32_t> old_to_new(num_vectors_, kInvalidId);
+        for (size_t u = 0; u < num_vectors_; ++u) {
+            if (!is_base_deleted(static_cast<uint32_t>(u))) {
+                old_to_new[u] = static_cast<uint32_t>(keep_old.size());
+                keep_old.push_back(u);
+            }
+        }
+        std::vector<DeltaNode> live_delta;
+        std::vector<uint32_t> delta_old_to_new(delta_nodes_.size(), kInvalidId);
+        for (size_t d = 0; d < delta_nodes_.size(); ++d) {
+            if (!delta_nodes_[d].deleted) {
+                delta_old_to_new[d] = static_cast<uint32_t>(keep_old.size() + live_delta.size());
+                live_delta.push_back(std::move(delta_nodes_[d]));
+            }
+        }
+        if (keep_old.empty()) {
+            std::vector<uint64_t> eids;
+            std::vector<float> vecs;
+            eids.reserve(live_delta.size());
+            vecs.reserve(live_delta.size() * orig_dim_);
+            for (const auto& dn : live_delta) {
+                eids.push_back(dn.ext_id);
+                vecs.insert(vecs.end(), dn.raw_orig.begin(), dn.raw_orig.end());
+            }
+            HubGraphConfig hc = cfg_;
+            hc.build_threads = n_threads;
+            hc.metric = metric_;
+            HubGraphIndex tmp;
+            const double sec = tmp.build_with_ext_ids(
+                vecs.data(), eids.data(), eids.size(), orig_dim_, hc, next_ext_id_);
+            *this = std::move(tmp);
+            return sec;
+        }
+        // Remap surviving base + live delta cleanly.
+        const size_t new_n = keep_old.size();
+        RaBitQIndex new_codec;
+        new_codec.compact_from(codec_, keep_old.data(), new_n);
+        auto remap_uid = [&](uint32_t uid) -> uint32_t {
+            if (uid < num_vectors_) return old_to_new[uid];
+            const size_t di = static_cast<size_t>(uid) - num_vectors_;
+            return (di < delta_old_to_new.size()) ? delta_old_to_new[di] : kInvalidId;
+        };
+        std::vector<std::vector<uint32_t>> new_adj(new_n);
+        uint32_t csr_tmp[64];
+        std::vector<uint32_t> raw_nbrs;
+        for (size_t nid = 0; nid < new_n; ++nid) {
+            raw_nbrs.clear();
+            gather_unified_neighbors(static_cast<uint32_t>(keep_old[nid]), csr_tmp, raw_nbrs);
+            for (uint32_t nb : raw_nbrs) {
+                if (nb < num_vectors_ && old_to_new[nb] != kInvalidId && old_to_new[nb] != nid) {
+                    const uint32_t mapped = old_to_new[nb];
+                    if (std::find(new_adj[nid].begin(), new_adj[nid].end(), mapped) == new_adj[nid].end()) {
+                        new_adj[nid].push_back(mapped);
+                    }
+                }
+            }
+            if (new_adj[nid].size() > effective_R_) new_adj[nid].resize(effective_R_);
+        }
+        for (auto& dn : live_delta) {
+            std::vector<uint32_t> remapped;
+            for (uint32_t nb : dn.adj) {
+                const uint32_t m = remap_uid(nb);
+                if (m != kInvalidId) remapped.push_back(m);
+            }
+            dn.adj = std::move(remapped);
+        }
+        AlignedBuffer<uint64_t> new_ext_ids(new_n);
+        AlignedBuffer<uint32_t> new_ext_to_int(static_cast<size_t>(next_ext_id_));
+        for (size_t e = 0; e < static_cast<size_t>(next_ext_id_); ++e) new_ext_to_int[e] = kInvalidId;
+        for (size_t nid = 0; nid < new_n; ++nid) {
+            const uint64_t eid = ext_ids_[keep_old[nid]];
+            new_ext_ids[nid] = eid;
+            new_ext_to_int[static_cast<size_t>(eid)] = static_cast<uint32_t>(nid);
+        }
+        for (size_t d = 0; d < live_delta.size(); ++d) {
+            new_ext_to_int[static_cast<size_t>(live_delta[d].ext_id)] = static_cast<uint32_t>(new_n + d);
+        }
+        mmap_region_.reset();
+        codec_ = std::move(new_codec);
+        num_vectors_ = new_n;
+        delta_nodes_ = std::move(live_delta);
+        live_count_ = new_n + delta_nodes_.size();
+        ext_ids_ = std::move(new_ext_ids);
+        ext_to_int_ = std::move(new_ext_to_int);
+        ep_ = (old_to_new[ep_] != kInvalidId) ? old_to_new[ep_] : 0U;
+        deleted_bitset_.reset();
+        extra_adj_.clear();
+        has_deletes_ = false;
+        has_dynamic_ = !delta_nodes_.empty();
+        ensure_connected(new_adj, effective_R_, codec_.d_pad());
+        build_hubs_and_csr(new_adj);
+        const auto t1 = std::chrono::steady_clock::now();
+        return std::chrono::duration<double>(t1 - t0).count();
+    }
+
+    // ========================================================================
+    // Pillar 5: 64-Byte Aligned BSTRv500 Persistence + Zero-Copy mmap
+    // ========================================================================
+    void save_index(const std::string& path, const float* optional_raw_fp32 = nullptr) const {
+        if (has_dynamic_) {
+            throw std::runtime_error(
+                "Call compact() before save_index() when dynamic add() vectors are pending");
+        }
         std::ofstream os(path, std::ios::binary | std::ios::trunc);
         if (!os) {
             throw std::runtime_error("Failed to open index file for writing: " + path);
         }
-        os.write(kMagicV400, sizeof(kMagicV400));
-        const uint32_t hdr_u32[10] = {
-            kFormatVersionV400,
-            static_cast<uint32_t>(dim_),
-            static_cast<uint32_t>(codec_.d_pad()),
-            ep_,
-            static_cast<uint32_t>(hub_kernel_),
-            effective_R_,
-            static_cast<uint32_t>(d_prefix_),
-            codec_.has_nested8() ? 1U : 0U,
-            static_cast<uint32_t>(cfg_.builder),
-            hub_uses_turboslice_ ? 1U : 0U,
-        };
-        os.write(reinterpret_cast<const char*>(hdr_u32), sizeof(hdr_u32));
-        const uint64_t hdr_u64[2] = {
-            static_cast<uint64_t>(num_vectors_),
-            static_cast<uint64_t>(num_hubs_),
-        };
-        os.write(reinterpret_cast<const char*>(hdr_u64), sizeof(hdr_u64));
-        os.write(reinterpret_cast<const char*>(&cfg_), sizeof(cfg_));
-        os.write(reinterpret_cast<const char*>(&build_seconds_), sizeof(build_seconds_));
 
-        codec_.write_binary_v4(os);
-        csr_.write_binary(os);
-        hub_slot_.write_binary(os);
-        hub_meta_.write_binary(os);
-        hub_fastscan_.write_binary(os);
-        hub_words_.write_binary(os);
+        // Collect 64-byte-aligned payload sections.
+        struct SecWrite {
+            uint32_t id = 0;
+            uint64_t count = 0;
+            uint64_t bytes = 0;
+            const void* ptr = nullptr;
+        };
+
+        CodecMetaV500 cmeta{};
+        cmeta.sum_ip4 = codec_.raw_sum_ip4();
+        cmeta.nonzero_count = static_cast<uint64_t>(codec_.raw_nonzero_count());
+        cmeta.quant_seed = codec_.params().quant_seed;
+        cmeta.rot_seed = codec_.params().rot_seed;
+        cmeta.eps_data = codec_.params().eps_data;
+        cmeta.eps_query = codec_.params().eps_query;
+        cmeta.use_optimal_clipping = codec_.params().use_optimal_clipping ? 1U : 0U;
+
+        std::vector<SecWrite> secs;
+        auto push_sec = [&](uint32_t id, uint64_t count, uint64_t bytes, const void* ptr) {
+            if (bytes > 0 && ptr != nullptr) {
+                secs.push_back(SecWrite{id, count, bytes, ptr});
+            }
+        };
+
+        push_sec(kSecCodecMeta, 1ULL, sizeof(cmeta), &cmeta);
+        push_sec(kSecExtIds, ext_ids_.size(), ext_ids_.size_bytes(), ext_ids_.data());
+        push_sec(kSecExtToInt, ext_to_int_.size(), ext_to_int_.size_bytes(), ext_to_int_.data());
+        push_sec(kSecCentroid, codec_.centroid_buf().size(), codec_.centroid_buf().size_bytes(), codec_.centroid_buf().data());
+        push_sec(kSecPlane0Words, codec_.plane0_words_buf().size(), codec_.plane0_words_buf().size_bytes(), codec_.plane0_words_buf().data());
+        push_sec(kSecPlane0FastScan, codec_.plane0_fastscan_buf().size(), codec_.plane0_fastscan_buf().size_bytes(), codec_.plane0_fastscan_buf().data());
+        push_sec(kSecPlane1Ex3, codec_.plane1_ex3_buf().size(), codec_.plane1_ex3_buf().size_bytes(), codec_.plane1_ex3_buf().data());
+        push_sec(kSecPlane1U4Nibbles, codec_.plane1_u4_nibbles_buf().size(), codec_.plane1_u4_nibbles_buf().size_bytes(), codec_.plane1_u4_nibbles_buf().data());
+        push_sec(kSecPlane1U4Residual, codec_.plane1_u4_residual_buf().size(), codec_.plane1_u4_residual_buf().size_bytes(), codec_.plane1_u4_residual_buf().data());
+        push_sec(kSecFAdd, codec_.f_add_buf().size(), codec_.f_add_buf().size_bytes(), codec_.f_add_buf().data());
+        push_sec(kSecFRescale, codec_.f_rescale_buf().size(), codec_.f_rescale_buf().size_bytes(), codec_.f_rescale_buf().data());
+        push_sec(kSecFErrorBase, codec_.f_error_base_buf().size(), codec_.f_error_base_buf().size_bytes(), codec_.f_error_base_buf().data());
+        push_sec(kSecFRescaleEx, codec_.f_rescale_ex_buf().size(), codec_.f_rescale_ex_buf().size_bytes(), codec_.f_rescale_ex_buf().data());
+        push_sec(kSecFRescaleN8, codec_.f_rescale_n8_buf().size(), codec_.f_rescale_n8_buf().size_bytes(), codec_.f_rescale_n8_buf().data());
+        push_sec(kSecPopcntB, codec_.popcnt_b_buf().size(), codec_.popcnt_b_buf().size_bytes(), codec_.popcnt_b_buf().data());
+        push_sec(kSecCsrOffsets, csr_.offsets_buf().size(), csr_.offsets_buf().size_bytes(), csr_.offsets_buf().data());
+        push_sec(kSecCsrDegrees, csr_.degrees_buf().size(), csr_.degrees_buf().size_bytes(), csr_.degrees_buf().data());
+        push_sec(kSecCsrArena, csr_.arena_buf().size(), csr_.arena_buf().size_bytes(), csr_.arena_buf().data());
+        push_sec(kSecHubSlot, hub_slot_.size(), hub_slot_.size_bytes(), hub_slot_.data());
+        push_sec(kSecHubMeta, hub_meta_.size(), hub_meta_.size_bytes(), hub_meta_.data());
+        push_sec(kSecHubFastScan, hub_fastscan_.size(), hub_fastscan_.size_bytes(), hub_fastscan_.data());
+        push_sec(kSecHubWords, hub_words_.size(), hub_words_.size_bytes(), hub_words_.data());
+        if (has_deletes_ && !deleted_bitset_.empty()) {
+            push_sec(kSecTombstones, deleted_bitset_.size(), deleted_bitset_.size_bytes(), deleted_bitset_.data());
+        }
+        if (optional_raw_fp32 != nullptr && num_vectors_ > 0) {
+            const uint64_t raw_cnt = static_cast<uint64_t>(next_ext_id_) * static_cast<uint64_t>(orig_dim_);
+            push_sec(kSecRawFp32, raw_cnt, raw_cnt * sizeof(float), optional_raw_fp32);
+        }
+
+        uint32_t flags = 0U;
+        if (codec_.has_nested8()) flags |= kV5FlagNested8;
+        if (hub_uses_turboslice_) flags |= kV5FlagTurboSlice;
+        if (has_deletes_ && !deleted_bitset_.empty()) flags |= kV5FlagHasDeletes;
+        if (codec_.has_fastscan_layout()) flags |= kV5FlagFastScan;
+        if (!codec_.plane1_ex3_buf().empty()) flags |= kV5FlagEx3;
+        if (reordered_) flags |= kV5FlagReordered;
+        if (optional_raw_fp32 != nullptr && num_vectors_ > 0) flags |= kV5FlagHasRawFp32;
+
+        FileHeaderV500 hdr{};
+        std::memcpy(hdr.magic, kMagicV500, sizeof(kMagicV500));
+        hdr.version = kFormatVersionV500;
+        hdr.metric = static_cast<uint32_t>(metric_);
+        hdr.orig_dim = static_cast<uint32_t>(orig_dim_);
+        hdr.internal_dim = static_cast<uint32_t>(internal_dim_);
+        hdr.d_pad = static_cast<uint32_t>(codec_.d_pad());
+        hdr.ep = ep_;
+        hdr.hub_kernel = static_cast<uint32_t>(hub_kernel_);
+        hdr.effective_R = effective_R_;
+        hdr.d_prefix = static_cast<uint32_t>(d_prefix_);
+        hdr.flags = flags;
+        hdr.builder = static_cast<uint32_t>(cfg_.builder);
+        hdr.section_count = static_cast<uint32_t>(secs.size());
+        hdr.num_vectors = static_cast<uint64_t>(num_vectors_);
+        hdr.num_hubs = static_cast<uint64_t>(num_hubs_);
+        hdr.live_count = static_cast<uint64_t>(live_count_);
+        hdr.next_ext_id = next_ext_id_;
+        hdr.csr_raw_adj_bytes = static_cast<uint64_t>(csr_.raw_adj_bytes());
+        hdr.build_seconds = build_seconds_;
+        hdr.mips_max_norm = mips_max_norm_;
+        hdr.hub_ratio = cfg_.hub_ratio;
+        hdr.alpha_pass1 = cfg_.alpha_pass1;
+        hdr.alpha_pass2 = cfg_.alpha_pass2;
+        hdr.L_build = cfg_.L_build;
+        hdr.seed = cfg_.seed;
+        hdr.polish_l = cfg_.polish_l;
+
+        const uint64_t table_end = sizeof(FileHeaderV500) + secs.size() * sizeof(SectionDescV500);
+        uint64_t cur_off = round_up_alignment(table_end, 64);
+
+        std::vector<SectionDescV500> descs(secs.size());
+        for (size_t i = 0; i < secs.size(); ++i) {
+            descs[i].id = secs[i].id;
+            descs[i].reserved = 0U;
+            descs[i].offset = cur_off;
+            descs[i].count = secs[i].count;
+            descs[i].bytes = secs[i].bytes;
+            cur_off = round_up_alignment(cur_off + secs[i].bytes, 64);
+        }
+
+        static const char kZeroPad[64]{};
+        uint32_t fnv = 2166136261U;
+        if (!descs.empty()) {
+            fnv = fnv1a_32_update(fnv, descs.data(), descs.size() * sizeof(SectionDescV500));
+        }
+        uint64_t written = table_end;
+        for (size_t i = 0; i < secs.size(); ++i) {
+            if (descs[i].offset > written) {
+                const uint64_t pad = descs[i].offset - written;
+                fnv = fnv1a_32_update(fnv, kZeroPad, static_cast<size_t>(pad));
+                written += pad;
+            }
+            fnv = fnv1a_32_update(fnv, secs[i].ptr, static_cast<size_t>(secs[i].bytes));
+            written += secs[i].bytes;
+        }
+        if (cur_off > written) {
+            fnv = fnv1a_32_update(fnv, kZeroPad, static_cast<size_t>(cur_off - written));
+        }
+        hdr.payload_fnv32 = fnv;
+
+        os.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+        if (!descs.empty()) {
+            os.write(reinterpret_cast<const char*>(descs.data()),
+                     static_cast<std::streamsize>(descs.size() * sizeof(SectionDescV500)));
+        }
+
+        written = table_end;
+        for (size_t i = 0; i < secs.size(); ++i) {
+            if (descs[i].offset > written) {
+                const uint64_t pad = descs[i].offset - written;
+                os.write(kZeroPad, static_cast<std::streamsize>(pad));
+                written += pad;
+            }
+            os.write(reinterpret_cast<const char*>(secs[i].ptr),
+                     static_cast<std::streamsize>(secs[i].bytes));
+            written += secs[i].bytes;
+        }
+        if (cur_off > written) {
+            os.write(kZeroPad, static_cast<std::streamsize>(cur_off - written));
+        }
         if (!os) {
-            throw std::runtime_error("I/O error writing index file: " + path);
+            throw std::runtime_error("I/O error writing BSTRv500 index file: " + path);
         }
     }
 
-    // Load seamlessly from either BSTRv400 or legacy BSTRv310 indexes with strict untrusted-file
-    // validation and strong exception safety (parse into temp before committing).
-    void load_index(const std::string& path) {
-        std::ifstream is(path, std::ios::binary);
-        if (!is) {
+    // Load seamlessly from BSTRv500 (with optional POSIX zero-copy mmap), BSTRv400, or BSTRv310.
+    // Strong exception safety: validates everything into tmp before committing *this = std::move(tmp).
+    void load_index(const std::string& path, bool use_mmap = false) {
+        std::ifstream probe(path, std::ios::binary | std::ios::ate);
+        if (!probe) {
             throw std::runtime_error("Failed to open index file for reading: " + path);
         }
-        is.seekg(0, std::ios::end);
-        const std::streamoff end_pos = is.tellg();
+        const std::streamoff end_pos = probe.tellg();
         if (end_pos < static_cast<std::streamoff>(8)) {
             throw std::runtime_error("Truncated or invalid BitStrata index file size: " + path);
         }
         const uint64_t file_size = static_cast<uint64_t>(end_pos);
-        is.seekg(0, std::ios::beg);
+        probe.seekg(0, std::ios::beg);
+        char magic[8] = {};
+        if (!probe.read(magic, sizeof(magic))) {
+            throw std::runtime_error("Truncated BitStrata index magic: " + path);
+        }
+        probe.close();
 
+        if (std::memcmp(magic, kMagicV500, sizeof(kMagicV500)) == 0) {
+            load_index_v500(path, file_size, use_mmap);
+            return;
+        }
+
+        // Legacy BSTRv400 / BSTRv310 path (always stream-parsed cleanly even if use_mmap=true).
+        std::ifstream is(path, std::ios::binary);
+        if (!is) {
+            throw std::runtime_error("Failed to open legacy index file for reading: " + path);
+        }
         auto rem_bytes = [&]() -> uint64_t {
             const std::streamoff cur = is.tellg();
-            if (cur < 0 || static_cast<uint64_t>(cur) > file_size) {
-                return 0;
-            }
+            if (cur < 0 || static_cast<uint64_t>(cur) > file_size) return 0;
             return file_size - static_cast<uint64_t>(cur);
         };
-
-        char magic[8] = {};
-        if (!is.read(magic, sizeof(magic))) {
-            throw std::runtime_error("Truncated BitStrata index magic: " + path);
+        char leg_magic[8] = {};
+        if (!is.read(leg_magic, sizeof(leg_magic))) {
+            throw std::runtime_error("Truncated legacy BitStrata magic: " + path);
         }
 
         HubGraphIndex tmp;
-        if (std::memcmp(magic, kMagicV400, sizeof(kMagicV400)) == 0) {
+        if (std::memcmp(leg_magic, kMagicV400, sizeof(kMagicV400)) == 0) {
             uint32_t hdr_u32[10] = {};
             uint64_t hdr_u64[2] = {};
-            const uint64_t hdr_need = sizeof(hdr_u32) + sizeof(hdr_u64) + sizeof(tmp.cfg_) + sizeof(tmp.build_seconds_);
+            LegacyHubGraphConfigV40 v4_cfg{};
+            const uint64_t hdr_need = sizeof(hdr_u32) + sizeof(hdr_u64) + sizeof(v4_cfg) + sizeof(tmp.build_seconds_);
             if (rem_bytes() < hdr_need ||
                 !is.read(reinterpret_cast<char*>(hdr_u32), sizeof(hdr_u32)) ||
                 !is.read(reinterpret_cast<char*>(hdr_u64), sizeof(hdr_u64)) ||
-                !is.read(reinterpret_cast<char*>(&tmp.cfg_), sizeof(tmp.cfg_)) ||
+                !is.read(reinterpret_cast<char*>(&v4_cfg), sizeof(v4_cfg)) ||
                 !is.read(reinterpret_cast<char*>(&tmp.build_seconds_), sizeof(tmp.build_seconds_))) {
                 throw std::runtime_error("Truncated BitStrata v4.0 index header: " + path);
             }
-            if (hdr_u32[0] != kFormatVersionV400) {
-                throw std::runtime_error("Unsupported BitStrata v4.0 index version");
-            }
-            if (hdr_u32[1] == 0 || hdr_u32[1] > (1U << 20)) {
-                throw std::runtime_error("Corrupt BitStrata v4.0 index dimension");
-            }
-            if (hdr_u64[0] == 0 || hdr_u64[0] > static_cast<uint64_t>(0x7FFFFFFFU)) {
-                throw std::runtime_error("Corrupt BitStrata v4.0 index vector count");
-            }
-            if (hdr_u64[1] > hdr_u64[0]) {
-                throw std::runtime_error("Corrupt BitStrata v4.0 index hub_count > num_vectors");
-            }
-            if (hdr_u32[3] >= hdr_u64[0]) {
-                throw std::runtime_error("Corrupt BitStrata v4.0 medoid out of bounds");
-            }
-            if (hdr_u32[4] > static_cast<uint32_t>(KernelKind::Auto)) {
-                throw std::runtime_error("Corrupt BitStrata v4.0 kernel kind");
-            }
-            if (hdr_u32[5] == 0 || hdr_u32[5] > 64U) {
-                throw std::runtime_error("Corrupt BitStrata v4.0 degree out of bounds");
-            }
-            if (hdr_u32[2] != static_cast<uint32_t>(compute_d_pad(hdr_u32[1]))) {
-                throw std::runtime_error("Corrupt BitStrata v4.0 d_pad mismatch");
-            }
+            if (hdr_u32[0] != kFormatVersionV400) throw std::runtime_error("Unsupported BitStrata v4.0 version");
+            if (hdr_u32[1] == 0 || hdr_u32[1] > (1U << 20)) throw std::runtime_error("Corrupt BSTRv400 dim");
+            if (hdr_u64[0] == 0 || hdr_u64[0] > static_cast<uint64_t>(0x7FFFFFFFU)) throw std::runtime_error("Corrupt BSTRv400 N");
+            if (hdr_u64[1] > hdr_u64[0]) throw std::runtime_error("Corrupt BSTRv400 hub_count > N");
+            if (hdr_u32[3] >= hdr_u64[0]) throw std::runtime_error("Corrupt BSTRv400 medoid out of bounds");
+            if (hdr_u32[4] > static_cast<uint32_t>(KernelKind::Auto)) throw std::runtime_error("Corrupt BSTRv400 kernel kind");
+            if (hdr_u32[5] == 0 || hdr_u32[5] > 64U) throw std::runtime_error("Corrupt BSTRv400 degree");
+            if (hdr_u32[2] != static_cast<uint32_t>(compute_d_pad(hdr_u32[1]))) throw std::runtime_error("Corrupt BSTRv400 d_pad");
+
             tmp.dim_ = static_cast<size_t>(hdr_u32[1]);
+            tmp.orig_dim_ = tmp.dim_;
+            tmp.internal_dim_ = tmp.dim_;
+            tmp.metric_ = Metric::L2;
             tmp.ep_ = hdr_u32[3];
             tmp.hub_kernel_ = static_cast<KernelKind>(hdr_u32[4]);
             tmp.effective_R_ = hdr_u32[5];
@@ -658,10 +1270,29 @@ public:
             tmp.hub_uses_turboslice_ = (hdr_u32[9] != 0U);
             tmp.num_vectors_ = static_cast<size_t>(hdr_u64[0]);
             tmp.num_hubs_ = static_cast<size_t>(hdr_u64[1]);
+            tmp.live_count_ = tmp.num_vectors_;
+            tmp.next_ext_id_ = static_cast<uint64_t>(tmp.num_vectors_);
+
+            tmp.cfg_.R = v4_cfg.R;
+            tmp.cfg_.L_build = v4_cfg.L_build;
+            tmp.cfg_.alpha_pass1 = v4_cfg.alpha_pass1;
+            tmp.cfg_.alpha_pass2 = v4_cfg.alpha_pass2;
+            tmp.cfg_.hub_ratio = v4_cfg.hub_ratio;
+            tmp.cfg_.seed = v4_cfg.seed;
+            tmp.cfg_.build_threads = v4_cfg.build_threads;
+            tmp.cfg_.use_optimal_clipping = v4_cfg.use_optimal_clipping;
+            tmp.cfg_.eps_data = v4_cfg.eps_data;
+            tmp.cfg_.eps_query = v4_cfg.eps_query;
+            tmp.cfg_.quant_seed = v4_cfg.quant_seed;
+            tmp.cfg_.builder = v4_cfg.builder;
+            tmp.cfg_.build_nested8 = v4_cfg.build_nested8;
+            tmp.cfg_.polish_l = v4_cfg.polish_l;
+            tmp.cfg_.metric = Metric::L2;
+            tmp.cfg_.enable_reordering = false;
 
             tmp.codec_.read_binary_v4(is, has_nested8, rem_bytes());
             if (tmp.codec_.num_vectors() != tmp.num_vectors_ || tmp.codec_.dim() != tmp.dim_) {
-                throw std::runtime_error("Corrupt BitStrata v4.0 codec geometry mismatch");
+                throw std::runtime_error("Corrupt BSTRv400 codec geometry mismatch");
             }
             tmp.csr_.read_binary(is, rem_bytes(), tmp.num_vectors_);
             tmp.hub_slot_.read_binary(is, rem_bytes());
@@ -669,7 +1300,7 @@ public:
             tmp.hub_fastscan_.read_binary(is, rem_bytes());
             tmp.hub_words_.read_binary(is, rem_bytes());
             tmp.loaded_format_version_ = kFormatVersionV400;
-        } else if (std::memcmp(magic, kMagicV310, sizeof(kMagicV310)) == 0) {
+        } else if (std::memcmp(leg_magic, kMagicV310, sizeof(kMagicV310)) == 0) {
             uint32_t hdr_u32[5] = {};
             uint64_t hdr_u64[2] = {};
             LegacyHubGraphConfigV31 legacy_cfg{};
@@ -681,32 +1312,24 @@ public:
                 !is.read(reinterpret_cast<char*>(&tmp.build_seconds_), sizeof(tmp.build_seconds_))) {
                 throw std::runtime_error("Truncated BitStrata v3.1 index header: " + path);
             }
-            if (hdr_u32[0] != kFormatVersionV310) {
-                throw std::runtime_error("Unsupported BitStrata v3.1 index version");
-            }
-            if (hdr_u32[1] == 0 || hdr_u32[1] > (1U << 20)) {
-                throw std::runtime_error("Corrupt BitStrata v3.1 index dimension");
-            }
-            if (hdr_u64[0] == 0 || hdr_u64[0] > static_cast<uint64_t>(0x7FFFFFFFU)) {
-                throw std::runtime_error("Corrupt BitStrata v3.1 index vector count");
-            }
-            if (hdr_u64[1] > hdr_u64[0]) {
-                throw std::runtime_error("Corrupt BitStrata v3.1 index hub_count > num_vectors");
-            }
-            if (hdr_u32[3] >= hdr_u64[0]) {
-                throw std::runtime_error("Corrupt BitStrata v3.1 medoid out of bounds");
-            }
-            if (hdr_u32[4] > static_cast<uint32_t>(KernelKind::Auto)) {
-                throw std::runtime_error("Corrupt BitStrata v3.1 kernel kind");
-            }
-            if (hdr_u32[2] != static_cast<uint32_t>(compute_d_pad(hdr_u32[1]))) {
-                throw std::runtime_error("Corrupt BitStrata v3.1 d_pad mismatch");
-            }
+            if (hdr_u32[0] != kFormatVersionV310) throw std::runtime_error("Unsupported BSTRv310 version");
+            if (hdr_u32[1] == 0 || hdr_u32[1] > (1U << 20)) throw std::runtime_error("Corrupt BSTRv310 dim");
+            if (hdr_u64[0] == 0 || hdr_u64[0] > static_cast<uint64_t>(0x7FFFFFFFU)) throw std::runtime_error("Corrupt BSTRv310 N");
+            if (hdr_u64[1] > hdr_u64[0]) throw std::runtime_error("Corrupt BSTRv310 hub_count > N");
+            if (hdr_u32[3] >= hdr_u64[0]) throw std::runtime_error("Corrupt BSTRv310 medoid out of bounds");
+            if (hdr_u32[4] > static_cast<uint32_t>(KernelKind::Auto)) throw std::runtime_error("Corrupt BSTRv310 kernel kind");
+            if (hdr_u32[2] != static_cast<uint32_t>(compute_d_pad(hdr_u32[1]))) throw std::runtime_error("Corrupt BSTRv310 d_pad");
+
             tmp.dim_ = static_cast<size_t>(hdr_u32[1]);
+            tmp.orig_dim_ = tmp.dim_;
+            tmp.internal_dim_ = tmp.dim_;
+            tmp.metric_ = Metric::L2;
             tmp.ep_ = hdr_u32[3];
             tmp.hub_kernel_ = static_cast<KernelKind>(hdr_u32[4]);
             tmp.num_vectors_ = static_cast<size_t>(hdr_u64[0]);
             tmp.num_hubs_ = static_cast<size_t>(hdr_u64[1]);
+            tmp.live_count_ = tmp.num_vectors_;
+            tmp.next_ext_id_ = static_cast<uint64_t>(tmp.num_vectors_);
             tmp.effective_R_ = legacy_cfg.R;
 
             tmp.cfg_.R = legacy_cfg.R;
@@ -723,10 +1346,12 @@ public:
             tmp.cfg_.builder = BuilderKind::Vamana;
             tmp.cfg_.build_nested8 = false;
             tmp.cfg_.polish_l = 0;
+            tmp.cfg_.metric = Metric::L2;
+            tmp.cfg_.enable_reordering = false;
 
             tmp.codec_.read_binary(is, rem_bytes());
             if (tmp.codec_.num_vectors() != tmp.num_vectors_ || tmp.codec_.dim() != tmp.dim_) {
-                throw std::runtime_error("Corrupt BitStrata v3.1 codec geometry mismatch");
+                throw std::runtime_error("Corrupt BSTRv310 codec geometry mismatch");
             }
             tmp.csr_.read_binary(is, rem_bytes(), tmp.num_vectors_);
             tmp.hub_slot_.read_binary(is, rem_bytes());
@@ -740,50 +1365,70 @@ public:
                                        (tmp.codec_.d_pad() >= 512);
             tmp.loaded_format_version_ = kFormatVersionV310;
         } else {
-            throw std::runtime_error("Invalid BitStrata index magic (expected BSTRv400 or BSTRv310): " + path);
+            throw std::runtime_error("Invalid BitStrata index magic (expected BSTRv500, BSTRv400, or BSTRv310): " + path);
         }
 
-        // Strict hub metadata & slot bounds verification (zero hot-loop cost).
-        if (tmp.hub_slot_.size() != tmp.num_vectors_) {
-            throw std::runtime_error("Corrupt BitStrata hub_slot size mismatch");
+        // Legacy formats use identity external <-> internal IDs.
+        tmp.ext_ids_.allocate(tmp.num_vectors_);
+        tmp.ext_to_int_.allocate(tmp.num_vectors_);
+        for (size_t i = 0; i < tmp.num_vectors_; ++i) {
+            tmp.ext_ids_[i] = static_cast<uint64_t>(i);
+            tmp.ext_to_int_[i] = static_cast<uint32_t>(i);
         }
-        if (tmp.hub_meta_.size() != tmp.num_hubs_) {
-            throw std::runtime_error("Corrupt BitStrata hub_meta size mismatch");
-        }
-        for (size_t u = 0; u < tmp.num_vectors_; ++u) {
-            const int32_t slot = tmp.hub_slot_[u];
-            if (slot < -1 || (slot >= 0 && static_cast<size_t>(slot) >= tmp.num_hubs_)) {
-                throw std::runtime_error("Corrupt BitStrata hub_slot entry out of bounds");
-            }
-        }
-        if (!tmp.hub_fastscan_.empty() &&
-            tmp.hub_fastscan_.size() != tmp.num_hubs_ * tmp.codec_.num_groups4() * 16) {
-            throw std::runtime_error("Corrupt BitStrata hub_fastscan size mismatch");
-        }
-        if (!tmp.hub_words_.empty() &&
-            tmp.hub_words_.size() != tmp.num_hubs_ * 32 * tmp.codec_.num_words()) {
-            throw std::runtime_error("Corrupt BitStrata hub_words size mismatch");
-        }
-        for (size_t h = 0; h < tmp.num_hubs_; ++h) {
-            const HubMetaBlock& hm = tmp.hub_meta_[h];
-            if (hm.valid_deg > 32U) {
-                throw std::runtime_error("Corrupt BitStrata hub valid_deg > 32");
-            }
-            for (uint32_t lane = 0; lane < static_cast<uint32_t>(hm.valid_deg); ++lane) {
-                if (static_cast<size_t>(hm.neighbor_ids[lane]) >= tmp.num_vectors_) {
-                    throw std::runtime_error("Corrupt BitStrata hub neighbor ID out of bounds");
-                }
-            }
-        }
+        tmp.validate_hub_and_ids();
         *this = std::move(tmp);
+    }
+
+    // Legacy v4.0 writer helper used in tests to prove BSTRv400 backward compatibility.
+    void save_index_legacy_v400(const std::string& path) const {
+        std::ofstream os(path, std::ios::binary | std::ios::trunc);
+        if (!os) throw std::runtime_error("Failed to open legacy v400 file: " + path);
+        os.write(kMagicV400, sizeof(kMagicV400));
+        const uint32_t hdr_u32[10] = {
+            kFormatVersionV400,
+            static_cast<uint32_t>(dim_),
+            static_cast<uint32_t>(codec_.d_pad()),
+            ep_,
+            static_cast<uint32_t>(hub_kernel_),
+            effective_R_,
+            static_cast<uint32_t>(d_prefix_),
+            codec_.has_nested8() ? 1U : 0U,
+            static_cast<uint32_t>(cfg_.builder),
+            hub_uses_turboslice_ ? 1U : 0U,
+        };
+        os.write(reinterpret_cast<const char*>(hdr_u32), sizeof(hdr_u32));
+        const uint64_t hdr_u64[2] = {static_cast<uint64_t>(num_vectors_), static_cast<uint64_t>(num_hubs_)};
+        os.write(reinterpret_cast<const char*>(hdr_u64), sizeof(hdr_u64));
+        LegacyHubGraphConfigV40 v4_cfg{};
+        v4_cfg.R = effective_R_;
+        v4_cfg.L_build = cfg_.L_build;
+        v4_cfg.alpha_pass1 = cfg_.alpha_pass1;
+        v4_cfg.alpha_pass2 = cfg_.alpha_pass2;
+        v4_cfg.hub_ratio = cfg_.hub_ratio;
+        v4_cfg.seed = cfg_.seed;
+        v4_cfg.build_threads = cfg_.build_threads;
+        v4_cfg.use_optimal_clipping = cfg_.use_optimal_clipping;
+        v4_cfg.eps_data = cfg_.eps_data;
+        v4_cfg.eps_query = cfg_.eps_query;
+        v4_cfg.quant_seed = cfg_.quant_seed;
+        v4_cfg.builder = cfg_.builder;
+        v4_cfg.build_nested8 = cfg_.build_nested8;
+        v4_cfg.polish_l = cfg_.polish_l;
+        os.write(reinterpret_cast<const char*>(&v4_cfg), sizeof(v4_cfg));
+        os.write(reinterpret_cast<const char*>(&build_seconds_), sizeof(build_seconds_));
+        codec_.write_binary_v4(os);
+        csr_.write_binary(os);
+        hub_slot_.write_binary(os);
+        hub_meta_.write_binary(os);
+        hub_fastscan_.write_binary(os);
+        hub_words_.write_binary(os);
+        if (!os) throw std::runtime_error("I/O error writing legacy v400 file: " + path);
     }
 
     // Legacy v3.1 writer helper used in tests to prove strict BSTRv310 backward compatibility.
     void save_index_legacy_v310(const std::string& path) const {
         std::ofstream os(path, std::ios::binary | std::ios::trunc);
-        if (!os) {
-            throw std::runtime_error("Failed to open legacy index file for writing: " + path);
-        }
+        if (!os) throw std::runtime_error("Failed to open legacy index file for writing: " + path);
         os.write(kMagicV310, sizeof(kMagicV310));
         const uint32_t hdr_u32[5] = {
             kFormatVersionV310,
@@ -793,10 +1438,7 @@ public:
             static_cast<uint32_t>(hub_kernel_),
         };
         os.write(reinterpret_cast<const char*>(hdr_u32), sizeof(hdr_u32));
-        const uint64_t hdr_u64[2] = {
-            static_cast<uint64_t>(num_vectors_),
-            static_cast<uint64_t>(num_hubs_),
-        };
+        const uint64_t hdr_u64[2] = {static_cast<uint64_t>(num_vectors_), static_cast<uint64_t>(num_hubs_)};
         os.write(reinterpret_cast<const char*>(hdr_u64), sizeof(hdr_u64));
         LegacyHubGraphConfigV31 legacy_cfg{};
         legacy_cfg.R = effective_R_;
@@ -812,16 +1454,13 @@ public:
         legacy_cfg.quant_seed = cfg_.quant_seed;
         os.write(reinterpret_cast<const char*>(&legacy_cfg), sizeof(legacy_cfg));
         os.write(reinterpret_cast<const char*>(&build_seconds_), sizeof(build_seconds_));
-
         codec_.write_binary(os);
         csr_.write_binary(os);
         hub_slot_.write_binary(os);
         hub_meta_.write_binary(os);
         hub_fastscan_.write_binary(os);
         hub_words_.write_binary(os);
-        if (!os) {
-            throw std::runtime_error("I/O error writing legacy index file: " + path);
-        }
+        if (!os) throw std::runtime_error("I/O error writing legacy index file: " + path);
     }
 
     HubIndexMemory index_memory_bytes() const noexcept {
@@ -829,7 +1468,7 @@ public:
         m.plane0_bytes = codec_.plane0_bytes();
         m.plane1_bytes = codec_.plane1_bytes();
         m.nested8_bytes = codec_.nested8_bytes();
-        m.metadata_bytes = codec_.metadata_bytes() + hub_slot_.size_bytes();
+        m.metadata_bytes = codec_.metadata_bytes() + hub_slot_.size_bytes() + ext_ids_.size_bytes();
         m.hub_coloc_bytes = hub_meta_.size_bytes() + hub_fastscan_.size_bytes() + hub_words_.size_bytes();
         m.csr_bytes = csr_.total_bytes();
         m.csr_raw_adj_bytes = csr_.raw_adj_bytes();
@@ -841,494 +1480,43 @@ public:
         return m;
     }
 
-    // Zero-Allocation 4-Bit Beam Search with L1D Visited Hash Set, 8B BeamEntry,
-    // Low-D Direct Cold-Node Path, High-D TurboSlice Prefix-4-Bit Filter,
-    // Fixed Elastic Convergence Termination, and Optional Nested8 / FP32 Reranking.
+    // ========================================================================
+    // Zero-Overhead Compile-Time Specialized Search (Pillar 3)
+    // ========================================================================
     GraphQueryStats search_graph_one(const float* query,
                                      uint64_t query_id,
                                      const GraphSearchConfig& cfg,
                                      GraphQueryWorkspace& ws,
                                      Candidate* out_topk,
                                      const float* optional_raw_fp32 = nullptr) const noexcept {
-        GraphQueryStats st;
-        const auto t0 = std::chrono::steady_clock::now();
-
-        const uint32_t k = std::clamp<uint32_t>(
-            cfg.k, 1U, static_cast<uint32_t>(GraphQueryWorkspace::kMaxK));
-        const uint32_t ef_max = std::clamp<uint32_t>(
-            std::max<uint32_t>(k, cfg.ef_max), 1U, static_cast<uint32_t>(GraphQueryWorkspace::kMaxEf));
-        const uint32_t ef_min = std::clamp<uint32_t>(std::max<uint32_t>(k, cfg.ef_min), 1U, ef_max);
-        const uint32_t ef_cap = ef_max;
-        const size_t d_pad = codec_.d_pad();
-        const bool is_high_d = (d_pad >= 512U);
-        const uint32_t eff_ef_min =
-            is_high_d ? std::max<uint32_t>(ef_min, (ef_max * 3U) / 4U)
-                      : std::max<uint32_t>(ef_min, (ef_max * 3U) / 10U);
-        const uint32_t eff_patience =
-            is_high_d ? std::max<uint32_t>(cfg.patience, ef_max / 2U)
-                      : std::max<uint32_t>(cfg.patience, ef_max / 8U);
-        const uint32_t watch_k = ef_cap;
-        PrefilterMode eff_prefilter = cfg.prefilter;
-        if (eff_prefilter == PrefilterMode::Auto) {
-            if (cfg.direct_cold == DirectCold4BitMode::On) {
-                eff_prefilter = PrefilterMode::None;
-            } else if (cfg.direct_cold == DirectCold4BitMode::Off && d_pad >= 512) {
-                eff_prefilter = PrefilterMode::TurboSlice;
-            } else if (cfg.direct_cold == DirectCold4BitMode::Off) {
-                eff_prefilter = PrefilterMode::Plane0;
-            } else {
-                eff_prefilter = (d_pad >= 512) ? PrefilterMode::TurboSlice : PrefilterMode::None;
-            }
+        if (has_dynamic_) {
+            return search_dynamic_one<false>(query, query_id, nullptr, 0, cfg, ws, out_topk, optional_raw_fp32);
         }
-        const bool use_turboslice = (eff_prefilter == PrefilterMode::TurboSlice) && (d_pad >= 128);
-        const bool use_plane0_cold = (eff_prefilter == PrefilterMode::Plane0);
-        const size_t prefix_dims = use_turboslice
-                                       ? ((d_prefix_ > 0 && d_prefix_ < d_pad)
-                                              ? d_prefix_
-                                              : std::min<size_t>(kTurboSlicePrefixDims, d_pad / 2))
-                                       : 0U;
-        const size_t prefix_chunks = prefix_dims / 64;
-        const float slice_std_factor =
-            (use_turboslice && prefix_dims > 0 && prefix_dims < d_pad)
-                ? std::sqrt(static_cast<float>(d_pad - prefix_dims) /
-                            (static_cast<float>(d_pad) * static_cast<float>(prefix_dims)))
-                : 0.0f;
-
-        ws.visited.reset();
-
-        const QueryQuantized qq = codec_.prepare_query_i8(
-            query, query_id, cfg.b_q, cfg.legacy_deterministic_mode,
-            ws.q_rot.data(), ws.q_u.data(), ws.q_i8.data(), prefix_dims);
-
-        const KernelKind eff_kernel = resolve_kernel(cfg.kernel, d_pad);
-        const bool hub_can_fastscan = (!hub_uses_turboslice_ && !hub_fastscan_.empty() &&
-                                       hub_kernel_ == KernelKind::Split256);
-        const bool hub_can_vpop = (!hub_uses_turboslice_ && !hub_words_.empty() &&
-                                   hub_kernel_ == KernelKind::Vpopcnt);
-
-        if ((eff_kernel == KernelKind::Split256 && !hub_uses_turboslice_) || hub_can_fastscan) {
-            build_fastscan_lut(ws.q_u.data(), d_pad, ws.lut_fastscan.data());
+        if (has_deletes_) {
+            return search_impl<false, true>(query, query_id, nullptr, 0, cfg, ws, out_topk, optional_raw_fp32);
         }
-        if (use_plane0_cold || hub_can_vpop || (eff_prefilter == PrefilterMode::Plane0 && num_hubs_ > 0)) {
-            build_query_bitplanes(ws.q_u.data(), d_pad, cfg.b_q, ws.q_planes.data());
+        return search_impl<false, false>(query, query_id, nullptr, 0, cfg, ws, out_topk, optional_raw_fp32);
+    }
+
+    GraphQueryStats search_filtered_one(const float* query,
+                                        uint64_t query_id,
+                                        const uint64_t* allowed_bitset,
+                                        size_t bitset_words,
+                                        const GraphSearchConfig& cfg,
+                                        GraphQueryWorkspace& ws,
+                                        Candidate* out_topk,
+                                        const float* optional_raw_fp32 = nullptr) const noexcept {
+        if (allowed_bitset == nullptr || bitset_words == 0) {
+            fill_sentinel_topk(out_topk, cfg.k);
+            return GraphQueryStats{};
         }
-
-        const float delta_q = qq.delta_q;
-        const float v_l = qq.v_l;
-        const float s_q_f = static_cast<float>(qq.s_q);
-        const float d_pad_f = static_cast<float>(d_pad);
-        const float inv_sqrt_d = qq.inv_sqrt_d;
-        const float norm_q = qq.norm_q;
-        const float g_add = qq.g_add;
-        const float gate_scale = cfg.gate_gamma * norm_q;
-
-        uint32_t beam_len = 0;
-        uint32_t first_unexpanded = 0;
-
-        auto insert_beam = [&](float d2_ex, uint32_t id) noexcept -> bool {
-            if (ef_cap == 0U || ef_cap > GraphQueryWorkspace::kMaxEf) {
-                return false;
-            }
-            if (beam_len >= ef_cap) {
-                const size_t last_idx = static_cast<size_t>(ef_cap - 1U);
-                if (!beam_better(d2_ex, id, ws.beam[last_idx])) {
-                    return false;
-                }
-                size_t lo = 0;
-                size_t hi = last_idx;
-                while (lo < hi) {
-                    const size_t mid = lo + ((hi - lo) >> 1);
-                    if (beam_better(d2_ex, id, ws.beam[mid])) {
-                        hi = mid;
-                    } else {
-                        lo = mid + 1;
-                    }
-                }
-                if (lo < last_idx) {
-                    std::memmove(&ws.beam[lo + 1], &ws.beam[lo],
-                                 (last_idx - lo) * sizeof(BeamEntry));
-                }
-                ws.beam[lo].set(d2_ex, id);
-                if (lo < static_cast<size_t>(first_unexpanded)) {
-                    first_unexpanded = static_cast<uint32_t>(lo);
-                }
-                return lo < static_cast<size_t>(watch_k);
-            }
-
-            const size_t len = static_cast<size_t>(beam_len);
-            size_t lo = 0;
-            size_t hi = len;
-            while (lo < hi) {
-                const size_t mid = lo + ((hi - lo) >> 1);
-                if (beam_better(d2_ex, id, ws.beam[mid])) {
-                    hi = mid;
-                } else {
-                    lo = mid + 1;
-                }
-            }
-            if (lo < len) {
-                std::memmove(&ws.beam[lo + 1], &ws.beam[lo],
-                             (len - lo) * sizeof(BeamEntry));
-            }
-            ws.beam[lo].set(d2_ex, id);
-            ++beam_len;
-            if (lo < static_cast<size_t>(first_unexpanded)) {
-                first_unexpanded = static_cast<uint32_t>(lo);
-            }
-            return lo < static_cast<size_t>(watch_k);
-        };
-
-        auto eval_stage1 = [&](float f_add, float f_rescale, uint16_t pop_b, int32_t s_int) noexcept -> float {
-            const float f_rescale_q = f_rescale * norm_q;
-            const float pop_term = static_cast<float>(2 * static_cast<int32_t>(pop_b)) - d_pad_f;
-            const float s_term = static_cast<float>(2 * s_int) - s_q_f;
-            const float ip_hat = inv_sqrt_d * (delta_q * s_term + v_l * pop_term);
-            return f_add + g_add + f_rescale_q * ip_hat;
-        };
-
-        auto prefetch_cand4 = [&](uint32_t id) noexcept {
-#if defined(__SSE__) || defined(__x86_64__)
-            const char* np = reinterpret_cast<const char*>(codec_.vec_nibbles(id));
-            _mm_prefetch(np, _MM_HINT_T0);
-            if (prefix_dims >= 128U) {
-                _mm_prefetch(np + 64, _MM_HINT_T0);
-            }
-            _mm_prefetch(reinterpret_cast<const char*>(codec_.f_add_ptr(id)), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(codec_.f_rescale_ex_ptr(id)), _MM_HINT_T0);
-#else
-            (void)id;
-#endif
-        };
-
-        auto score_unvis_list = [&](const uint32_t* ids, uint32_t cnt,
-                                    bool beam_full_now, float beam_worst_now,
-                                    bool& topk_changed_flag) noexcept {
-            const uint32_t pf_init = std::min<uint32_t>(4U, cnt);
-            for (uint32_t i = 0; i < pf_init; ++i) {
-                prefetch_cand4(ids[i]);
-            }
-            for (uint32_t i = 0; i < cnt; ++i) {
-                if (i + 4U < cnt) {
-                    prefetch_cand4(ids[i + 4U]);
-                }
-                const uint32_t cid = ids[i];
-                ++st.stage1_scored;
-                float d2_ex = 0.0f;
-                if (use_turboslice) {
-                    const float cur_worst =
-                        (beam_len >= ef_cap && ef_cap > 0U && ef_cap <= GraphQueryWorkspace::kMaxEf)
-                            ? ws.beam[ef_cap - 1U].dist
-                            : beam_worst_now;
-                    const bool full_now = beam_full_now || (beam_len >= ef_cap);
-                    if (!codec_.refine_turboslice_nibbles(cid, qq, ws.q_i8.data(),
-                                                          prefix_chunks, cfg.slice_z,
-                                                          slice_std_factor, full_now,
-                                                          cur_worst, d2_ex)) {
-                        continue;
-                    }
-                } else {
-                    d2_ex = codec_.refine_stage2_nibbles(cid, qq, ws.q_i8.data());
-                }
-                ++st.stage2_refined;
-                if (beam_len >= ef_cap && ef_cap > 0U && ef_cap <= GraphQueryWorkspace::kMaxEf) {
-                    if (d2_ex > ws.beam[ef_cap - 1U].dist) continue;
-                }
-                if (insert_beam(d2_ex, cid)) {
-                    topk_changed_flag = true;
-                }
-            }
-        };
-
-        // Seed entry point directly with exact 4-bit nibble distance.
-        {
-            (void)ws.visited.test_and_set(ep_);
-            const float d2_ep = codec_.refine_stage2_nibbles(ep_, qq, ws.q_i8.data());
-            (void)insert_beam(d2_ep, ep_);
-            ++st.stage1_scored;
-            ++st.stage2_refined;
+        if (has_dynamic_) {
+            return search_dynamic_one<true>(query, query_id, allowed_bitset, bitset_words, cfg, ws, out_topk, optional_raw_fp32);
         }
-
-        uint32_t no_improve_hops = 0;
-        float best_kth_dist = std::numeric_limits<float>::infinity();
-        const size_t num_words = codec_.num_words();
-        const size_t num_groups4 = codec_.num_groups4();
-
-        while (st.hops < ef_max) {
-            while (first_unexpanded < beam_len && ws.beam[first_unexpanded].is_expanded()) {
-                ++first_unexpanded;
-            }
-            if (first_unexpanded >= beam_len) {
-                break;
-            }
-            const uint32_t pick = first_unexpanded;
-
-            // Fixed elastic early termination (v4.0):
-            // - Never stops before eff_ef_min = max(ef_min, 0.30 * ef_max) or before beam is full.
-            // - Never stops while unexpanded candidates remain closer than the current k-th result.
-            // - Tracks genuine improvement across the full beam window (watch_k = ef_cap) with scaled patience.
-            if (cfg.adaptive_ef && st.hops >= eff_ef_min && no_improve_hops >= eff_patience &&
-                beam_len >= ef_cap && beam_len >= k &&
-                ws.beam[pick].dist > ws.beam[k - 1U].dist) {
-                break;
-            }
-
-            ws.beam[pick].mark_expanded();
-            const uint32_t u = ws.beam[pick].id();
-            ++first_unexpanded;
-            ++st.hops;
-            bool topk_changed = false;
-            const uint32_t prev_beam_len = beam_len;
-
-            const bool beam_full = (beam_len >= ef_cap && ef_cap > 0U && ef_cap <= GraphQueryWorkspace::kMaxEf);
-            const float beam_worst = beam_full ? ws.beam[ef_cap - 1U].dist
-                                               : std::numeric_limits<float>::infinity();
-
-            const int32_t hslot = hub_slot_[u];
-            if (hslot >= 0) {
-                ++st.hub_hits;
-                const size_t h = static_cast<size_t>(hslot);
-                const HubMetaBlock& hm = hub_meta_[h];
-                const uint32_t deg = static_cast<uint32_t>(hm.valid_deg);
-
-                if (hub_can_fastscan && !use_turboslice && eff_prefilter != PrefilterMode::None) {
-                    scan_block32_zen4_split256(hub_fastscan_.data() + h * num_groups4 * 16,
-                                               num_groups4, ws.lut_fastscan.data(), ws.s_int);
-                    uint32_t surv_count = 0;
-                    for (uint32_t lane = 0; lane < deg; ++lane) {
-                        const uint32_t nb = hm.neighbor_ids[lane];
-                        if (ws.visited.test_and_set(nb)) continue;
-                        ++st.stage1_scored;
-                        const float d2_hat = eval_stage1(hm.f_add[lane], hm.f_rescale[lane],
-                                                         hm.popcnt_b[lane], ws.s_int[lane]);
-                        const float gate = beam_worst + gate_scale * hm.f_error_base[lane];
-                        if (d2_hat < gate && surv_count < 32U) {
-                            ws.surv_ids[surv_count++] = nb;
-                        }
-                    }
-                    const uint32_t pf_init = std::min<uint32_t>(4U, surv_count);
-                    for (uint32_t s = 0; s < pf_init; ++s) prefetch_cand4(ws.surv_ids[s]);
-                    for (uint32_t s = 0; s < surv_count; ++s) {
-                        if (s + 4U < surv_count) prefetch_cand4(ws.surv_ids[s + 4U]);
-                        const uint32_t cid = ws.surv_ids[s];
-                        const float d2_ex = codec_.refine_stage2_nibbles(cid, qq, ws.q_i8.data());
-                        ++st.stage2_refined;
-                        if (beam_len >= ef_cap && ef_cap > 0U && ef_cap <= GraphQueryWorkspace::kMaxEf) {
-                            if (d2_ex > ws.beam[ef_cap - 1U].dist) continue;
-                        }
-                        if (insert_beam(d2_ex, cid)) topk_changed = true;
-                    }
-                } else if (hub_can_vpop && use_plane0_cold) {
-                    scan_block32_avx512_vpopcnt(hub_words_.data() + h * 32 * num_words,
-                                                num_words, ws.q_planes.data(), cfg.b_q, ws.s_int);
-                    uint32_t surv_count = 0;
-                    for (uint32_t lane = 0; lane < deg; ++lane) {
-                        const uint32_t nb = hm.neighbor_ids[lane];
-                        if (ws.visited.test_and_set(nb)) continue;
-                        ++st.stage1_scored;
-                        const float d2_hat = eval_stage1(hm.f_add[lane], hm.f_rescale[lane],
-                                                         hm.popcnt_b[lane], ws.s_int[lane]);
-                        const float gate = beam_worst + gate_scale * hm.f_error_base[lane];
-                        if (d2_hat < gate && surv_count < 32U) {
-                            ws.surv_ids[surv_count++] = nb;
-                        }
-                    }
-                    const uint32_t pf_init = std::min<uint32_t>(4U, surv_count);
-                    for (uint32_t s = 0; s < pf_init; ++s) prefetch_cand4(ws.surv_ids[s]);
-                    for (uint32_t s = 0; s < surv_count; ++s) {
-                        if (s + 4U < surv_count) prefetch_cand4(ws.surv_ids[s + 4U]);
-                        const uint32_t cid = ws.surv_ids[s];
-                        const float d2_ex = codec_.refine_stage2_nibbles(cid, qq, ws.q_i8.data());
-                        ++st.stage2_refined;
-                        if (beam_len >= ef_cap && ef_cap > 0U && ef_cap <= GraphQueryWorkspace::kMaxEf) {
-                            if (d2_ex > ws.beam[ef_cap - 1U].dist) continue;
-                        }
-                        if (insert_beam(d2_ex, cid)) topk_changed = true;
-                    }
-                } else if (use_plane0_cold) {
-                    // Explicit --prefilter plane0 on high-D TurboSlice hub index without duplicated hub_words_.
-                    uint32_t unvis_cnt = 0;
-                    for (uint32_t lane = 0; lane < deg; ++lane) {
-                        const uint32_t nb = hm.neighbor_ids[lane];
-                        if (!ws.visited.test_and_set(nb) && unvis_cnt < 32U) {
-                            ws.unvis_buf[unvis_cnt++] = nb;
-                        }
-                    }
-                    uint32_t surv_count = 0;
-                    for (uint32_t i = 0; i < unvis_cnt; ++i) {
-                        const uint32_t nb = ws.unvis_buf[i];
-                        ++st.stage1_scored;
-                        const int32_t s_nb = codec_.score_single_plane0_vpop(nb, ws.q_planes.data(), cfg.b_q);
-                        const float d2_hat = eval_stage1(codec_.f_add(nb), codec_.f_rescale(nb),
-                                                         codec_.popcnt_b(nb), s_nb);
-                        const float gate = beam_worst + gate_scale * codec_.f_error_base(nb);
-                        if (d2_hat < gate && surv_count < 32U) {
-                            ws.surv_ids[surv_count++] = nb;
-                        }
-                    }
-                    const uint32_t pf_init = std::min<uint32_t>(4U, surv_count);
-                    for (uint32_t s = 0; s < pf_init; ++s) prefetch_cand4(ws.surv_ids[s]);
-                    for (uint32_t s = 0; s < surv_count; ++s) {
-                        if (s + 4U < surv_count) prefetch_cand4(ws.surv_ids[s + 4U]);
-                        const uint32_t cid = ws.surv_ids[s];
-                        const float d2_ex = codec_.refine_stage2_nibbles(cid, qq, ws.q_i8.data());
-                        ++st.stage2_refined;
-                        if (beam_len >= ef_cap && ef_cap > 0U && ef_cap <= GraphQueryWorkspace::kMaxEf) {
-                            if (d2_ex > ws.beam[ef_cap - 1U].dist) continue;
-                        }
-                        if (insert_beam(d2_ex, cid)) topk_changed = true;
-                    }
-                } else {
-                    // Hub TurboSlice (high-D) or direct 4-bit (prefilter=none).
-                    uint32_t unvis_cnt = 0;
-                    for (uint32_t lane = 0; lane < deg; ++lane) {
-                        const uint32_t nb = hm.neighbor_ids[lane];
-                        if (!ws.visited.test_and_set(nb) && unvis_cnt < 32U) {
-                            ws.unvis_buf[unvis_cnt++] = nb;
-                        }
-                    }
-                    score_unvis_list(ws.unvis_buf, unvis_cnt, beam_full, beam_worst, topk_changed);
-                }
-            } else if (!use_plane0_cold) {
-                // Cold-node path: either Direct 4-bit (D_pad <= 256) or TurboSlice Prefix-4-bit (D_pad >= 512).
-                const uint32_t deg = csr_.decode_neighbors(u, ws.nbr_buf);
-                uint32_t unvis_cnt = 0;
-                for (uint32_t j = 0; j < deg; ++j) {
-                    const uint32_t nb = ws.nbr_buf[j];
-                    if (!ws.visited.test_and_set(nb) && unvis_cnt < 64U) {
-                        ws.unvis_buf[unvis_cnt++] = nb;
-                    }
-                }
-                score_unvis_list(ws.unvis_buf, unvis_cnt, beam_full, beam_worst, topk_changed);
-            } else {
-                // Legacy Plane-0 two-stage cold-node path (--prefilter plane0 or --direct-cold 0 on low-D).
-                const uint32_t deg = csr_.decode_neighbors(u, ws.nbr_buf);
-                uint32_t unvis_cnt = 0;
-                for (uint32_t j = 0; j < deg; ++j) {
-                    const uint32_t nb = ws.nbr_buf[j];
-                    if (!ws.visited.test_and_set(nb) && unvis_cnt < 64U) {
-                        ws.unvis_buf[unvis_cnt++] = nb;
-                    }
-                }
-                uint32_t surv_count = 0;
-                for (uint32_t i = 0; i < unvis_cnt; ++i) {
-#if defined(__SSE__) || defined(__x86_64__)
-                    if (i + 2U < unvis_cnt) {
-                        _mm_prefetch(reinterpret_cast<const char*>(codec_.vec_words(ws.unvis_buf[i + 2U])), _MM_HINT_T0);
-                    }
-#endif
-                    const uint32_t nb = ws.unvis_buf[i];
-                    ++st.stage1_scored;
-                    const int32_t s_nb = codec_.score_single_plane0_vpop(nb, ws.q_planes.data(), cfg.b_q);
-                    const float d2_hat = eval_stage1(codec_.f_add(nb), codec_.f_rescale(nb),
-                                                     codec_.popcnt_b(nb), s_nb);
-                    const float gate = beam_worst + gate_scale * codec_.f_error_base(nb);
-                    if (d2_hat < gate && surv_count < 64U) {
-                        ws.surv_ids[surv_count++] = nb;
-                    }
-                }
-                const uint32_t pf_init = std::min<uint32_t>(4U, surv_count);
-                for (uint32_t s = 0; s < pf_init; ++s) prefetch_cand4(ws.surv_ids[s]);
-                for (uint32_t s = 0; s < surv_count; ++s) {
-                    if (s + 4U < surv_count) prefetch_cand4(ws.surv_ids[s + 4U]);
-                    const uint32_t cid = ws.surv_ids[s];
-                    const float d2_ex = codec_.refine_stage2_nibbles(cid, qq, ws.q_i8.data());
-                    ++st.stage2_refined;
-                    if (beam_len >= ef_cap && ef_cap > 0U && ef_cap <= GraphQueryWorkspace::kMaxEf) {
-                        if (d2_ex > ws.beam[ef_cap - 1U].dist) continue;
-                    }
-                    if (insert_beam(d2_ex, cid)) topk_changed = true;
-                }
-            }
-
-            if (beam_len >= k) {
-                const float cur_kth = ws.beam[k - 1U].dist;
-                const bool rel_improved = (cur_kth < best_kth_dist * (1.0f - 1e-4f));
-                if (rel_improved) {
-                    best_kth_dist = cur_kth;
-                }
-                if (topk_changed || prev_beam_len < k || rel_improved) {
-                    no_improve_hops = 0U;
-                } else {
-                    ++no_improve_hops;
-                }
-            } else {
-                no_improve_hops = 0U;
-            }
+        if (has_deletes_) {
+            return search_impl<true, true>(query, query_id, allowed_bitset, bitset_words, cfg, ws, out_topk, optional_raw_fp32);
         }
-
-        // Phase C: Reranking dispatch (auto -> fp32 if raw resident, else nested8 if available).
-        RerankMode eff_rerank = cfg.rerank_mode;
-        if (eff_rerank == RerankMode::Auto) {
-            if (cfg.rerank_k > 0) {
-                if (optional_raw_fp32 != nullptr) {
-                    eff_rerank = RerankMode::Fp32;
-                } else if (codec_.has_nested8()) {
-                    eff_rerank = RerankMode::Nested8;
-                } else {
-                    eff_rerank = RerankMode::None;
-                }
-            } else {
-                eff_rerank = RerankMode::None;
-            }
-        }
-
-        if (cfg.rerank_k > 0 && eff_rerank == RerankMode::Fp32 && optional_raw_fp32 != nullptr) {
-            const uint32_t rerank_n = std::min<uint32_t>(
-                beam_len, std::max<uint32_t>(k, cfg.rerank_k));
-            for (uint32_t i = 0; i < k; ++i) {
-                ws.topk[i].dist = std::numeric_limits<float>::infinity();
-                ws.topk[i].id = std::numeric_limits<uint32_t>::max();
-            }
-            for (uint32_t i = 0; i < rerank_n; ++i) {
-                const uint32_t cid = ws.beam[i].id();
-                const float exact_d2 = l2_sq_f32_simd(
-                    optional_raw_fp32 + static_cast<size_t>(cid) * dim_, query, dim_);
-                if (candidate_better(exact_d2, cid, ws.topk[k - 1])) {
-                    uint32_t pos = k - 1;
-                    while (pos > 0 && candidate_better(exact_d2, cid, ws.topk[pos - 1])) {
-                        ws.topk[pos] = ws.topk[pos - 1];
-                        --pos;
-                    }
-                    ws.topk[pos].dist = exact_d2;
-                    ws.topk[pos].id = cid;
-                }
-            }
-        } else if (cfg.rerank_k > 0 && eff_rerank == RerankMode::Nested8 && codec_.has_nested8()) {
-            const uint32_t rerank_n = std::min<uint32_t>(
-                beam_len, std::max<uint32_t>(k, cfg.rerank_k));
-            for (uint32_t i = 0; i < k; ++i) {
-                ws.topk[i].dist = std::numeric_limits<float>::infinity();
-                ws.topk[i].id = std::numeric_limits<uint32_t>::max();
-            }
-            for (uint32_t i = 0; i < rerank_n; ++i) {
-                const uint32_t cid = ws.beam[i].id();
-                const float n8_d2 = codec_.refine_nested8(cid, qq, ws.q_i8.data());
-                if (candidate_better(n8_d2, cid, ws.topk[k - 1])) {
-                    uint32_t pos = k - 1;
-                    while (pos > 0 && candidate_better(n8_d2, cid, ws.topk[pos - 1])) {
-                        ws.topk[pos] = ws.topk[pos - 1];
-                        --pos;
-                    }
-                    ws.topk[pos].dist = n8_d2;
-                    ws.topk[pos].id = cid;
-                }
-            }
-        } else {
-            const uint32_t copy_n = std::min<uint32_t>(beam_len, k);
-            for (uint32_t i = 0; i < copy_n; ++i) {
-                ws.topk[i].dist = ws.beam[i].dist;
-                ws.topk[i].id = ws.beam[i].id();
-            }
-            for (uint32_t i = copy_n; i < k; ++i) {
-                ws.topk[i].dist = std::numeric_limits<float>::infinity();
-                ws.topk[i].id = std::numeric_limits<uint32_t>::max();
-            }
-        }
-
-        std::memcpy(out_topk, ws.topk, static_cast<size_t>(k) * sizeof(Candidate));
-        const auto t1 = std::chrono::steady_clock::now();
-        st.latency_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
-        return st;
+        return search_impl<true, false>(query, query_id, allowed_bitset, bitset_words, cfg, ws, out_topk, optional_raw_fp32);
     }
 
     // Zero-copy raw pointer batch search for C-ABI & Python ctypes bindings.
@@ -1336,9 +1524,53 @@ public:
                           const GraphSearchConfig& cfg,
                           Candidate* out_results,
                           const float* optional_raw_fp32 = nullptr) const {
-        if (q_count == 0 || queries_f32 == nullptr || out_results == nullptr) {
-            return;
+        if (q_count == 0 || queries_f32 == nullptr || out_results == nullptr) return;
+        const float* raw_ptr = (optional_raw_fp32 != nullptr) ? optional_raw_fp32 : mmapped_raw_fp32_;
+        const uint32_t k = cfg.k;
+        const uint32_t n_threads = std::max<uint32_t>(
+            1U, std::min<uint32_t>(cfg.threads, static_cast<uint32_t>(q_count)));
+        const size_t chunk_size = (q_count <= 2000) ? 8U : 32U;
+        std::atomic<size_t> next_idx{0};
+
+        auto run_chunk = [&](GraphQueryWorkspace& ws, size_t start, size_t end) {
+            for (size_t qi = start; qi < end; ++qi) {
+                (void)search_graph_one(
+                    queries_f32 + qi * orig_dim_, static_cast<uint64_t>(qi),
+                    cfg, ws, out_results + qi * k, raw_ptr);
+            }
+        };
+
+        if (n_threads == 1) {
+            GraphQueryWorkspace ws;
+            ws.init(std::max<size_t>(1, num_vectors_), codec_.d_pad(), codec_.num_words(),
+                    codec_.num_groups4(), cfg.b_q, internal_dim_);
+            run_chunk(ws, 0, q_count);
+        } else {
+            std::vector<std::thread> pool;
+            pool.reserve(n_threads);
+            for (uint32_t tid = 0; tid < n_threads; ++tid) {
+                pool.emplace_back([&]() {
+                    GraphQueryWorkspace ws;
+                    ws.init(std::max<size_t>(1, num_vectors_), codec_.d_pad(), codec_.num_words(),
+                            codec_.num_groups4(), cfg.b_q, internal_dim_);
+                    while (true) {
+                        const size_t start = next_idx.fetch_add(chunk_size, std::memory_order_relaxed);
+                        if (start >= q_count) break;
+                        run_chunk(ws, start, std::min(q_count, start + chunk_size));
+                    }
+                });
+            }
+            for (auto& th : pool) th.join();
         }
+    }
+
+    void search_filtered_batch_raw(const float* queries_f32, size_t q_count,
+                                   const uint64_t* allowed_bitset, size_t bitset_words,
+                                   const GraphSearchConfig& cfg,
+                                   Candidate* out_results,
+                                   const float* optional_raw_fp32 = nullptr) const {
+        if (q_count == 0 || queries_f32 == nullptr || out_results == nullptr) return;
+        const float* raw_ptr = (optional_raw_fp32 != nullptr) ? optional_raw_fp32 : mmapped_raw_fp32_;
         const uint32_t k = cfg.k;
         const uint32_t n_threads = std::max<uint32_t>(
             1U, std::min<uint32_t>(cfg.threads, static_cast<uint32_t>(q_count)));
@@ -1347,11 +1579,12 @@ public:
 
         if (n_threads == 1) {
             GraphQueryWorkspace ws;
-            ws.init(num_vectors_, codec_.d_pad(), codec_.num_words(), codec_.num_groups4(), cfg.b_q);
+            ws.init(std::max<size_t>(1, num_vectors_), codec_.d_pad(), codec_.num_words(),
+                    codec_.num_groups4(), cfg.b_q, internal_dim_);
             for (size_t qi = 0; qi < q_count; ++qi) {
-                (void)search_graph_one(
-                    queries_f32 + qi * dim_, static_cast<uint64_t>(qi),
-                    cfg, ws, out_results + qi * k, optional_raw_fp32);
+                (void)search_filtered_one(
+                    queries_f32 + qi * orig_dim_, static_cast<uint64_t>(qi),
+                    allowed_bitset, bitset_words, cfg, ws, out_results + qi * k, raw_ptr);
             }
         } else {
             std::vector<std::thread> pool;
@@ -1359,15 +1592,16 @@ public:
             for (uint32_t tid = 0; tid < n_threads; ++tid) {
                 pool.emplace_back([&]() {
                     GraphQueryWorkspace ws;
-                    ws.init(num_vectors_, codec_.d_pad(), codec_.num_words(), codec_.num_groups4(), cfg.b_q);
+                    ws.init(std::max<size_t>(1, num_vectors_), codec_.d_pad(), codec_.num_words(),
+                            codec_.num_groups4(), cfg.b_q, internal_dim_);
                     while (true) {
                         const size_t start = next_idx.fetch_add(chunk_size, std::memory_order_relaxed);
                         if (start >= q_count) break;
                         const size_t end = std::min(q_count, start + chunk_size);
                         for (size_t qi = start; qi < end; ++qi) {
-                            (void)search_graph_one(
-                                queries_f32 + qi * dim_, static_cast<uint64_t>(qi),
-                                cfg, ws, out_results + qi * k, optional_raw_fp32);
+                            (void)search_filtered_one(
+                                queries_f32 + qi * orig_dim_, static_cast<uint64_t>(qi),
+                                allowed_bitset, bitset_words, cfg, ws, out_results + qi * k, raw_ptr);
                         }
                     }
                 });
@@ -1382,6 +1616,7 @@ public:
                                     std::vector<Candidate>& out_results,
                                     const GroundTruthI32* gt = nullptr,
                                     const float* optional_raw_fp32 = nullptr) const {
+        const float* raw_ptr = (optional_raw_fp32 != nullptr) ? optional_raw_fp32 : mmapped_raw_fp32_;
         const size_t q_count = queries.count;
         const uint32_t k = cfg.k;
         out_results.assign(q_count * k, Candidate{});
@@ -1395,17 +1630,16 @@ public:
         }
         AlignedBuffer<GraphQueryStats> stats(q_count);
 
-        // Fixed 32-query unmeasured warmup pass eliminates cold post-build TLB/cache dip.
         if (q_count > 0) {
             const size_t warmup_n = std::min<size_t>(32, q_count);
             GraphQueryWorkspace warm_ws;
-            warm_ws.init(num_vectors_, codec_.d_pad(), codec_.num_words(), codec_.num_groups4(), cfg.b_q);
+            warm_ws.init(std::max<size_t>(1, num_vectors_), codec_.d_pad(), codec_.num_words(),
+                         codec_.num_groups4(), cfg.b_q, internal_dim_);
             std::vector<Candidate> warm_out(k);
             for (size_t wi = 0; wi < warmup_n; ++wi) {
                 const size_t qi = order[wi];
                 const GraphQueryStats ws_st = search_graph_one(
-                    queries.row(qi), static_cast<uint64_t>(qi), cfg, warm_ws, warm_out.data(),
-                    optional_raw_fp32);
+                    queries.row(qi), static_cast<uint64_t>(qi), cfg, warm_ws, warm_out.data(), raw_ptr);
                 const uint64_t prev = g_bitstrata_dce_sink;
                 g_bitstrata_dce_sink = prev ^ ws_st.stage1_scored ^ warm_out[0].id;
             }
@@ -1417,12 +1651,12 @@ public:
         const auto wall_t0 = std::chrono::steady_clock::now();
         if (n_threads == 1) {
             GraphQueryWorkspace ws;
-            ws.init(num_vectors_, codec_.d_pad(), codec_.num_words(), codec_.num_groups4(), cfg.b_q);
+            ws.init(std::max<size_t>(1, num_vectors_), codec_.d_pad(), codec_.num_words(),
+                    codec_.num_groups4(), cfg.b_q, internal_dim_);
             for (size_t idx = 0; idx < q_count; ++idx) {
                 const size_t qi = order[idx];
                 stats[qi] = search_graph_one(queries.row(qi), static_cast<uint64_t>(qi),
-                                             cfg, ws, out_results.data() + qi * k,
-                                             optional_raw_fp32);
+                                             cfg, ws, out_results.data() + qi * k, raw_ptr);
             }
         } else {
             std::vector<std::thread> pool;
@@ -1430,7 +1664,8 @@ public:
             for (uint32_t tid = 0; tid < n_threads; ++tid) {
                 pool.emplace_back([&]() {
                     GraphQueryWorkspace ws;
-                    ws.init(num_vectors_, codec_.d_pad(), codec_.num_words(), codec_.num_groups4(), cfg.b_q);
+                    ws.init(std::max<size_t>(1, num_vectors_), codec_.d_pad(), codec_.num_words(),
+                            codec_.num_groups4(), cfg.b_q, internal_dim_);
                     while (true) {
                         const size_t start = next_idx.fetch_add(chunk_size, std::memory_order_relaxed);
                         if (start >= q_count) break;
@@ -1438,8 +1673,7 @@ public:
                         for (size_t idx = start; idx < end; ++idx) {
                             const size_t qi = order[idx];
                             stats[qi] = search_graph_one(queries.row(qi), static_cast<uint64_t>(qi),
-                                                         cfg, ws, out_results.data() + qi * k,
-                                                         optional_raw_fp32);
+                                                         cfg, ws, out_results.data() + qi * k, raw_ptr);
                         }
                     }
                 });
@@ -1546,18 +1780,1552 @@ public:
     uint32_t degree() const noexcept { return effective_R_; }
     size_t num_hubs() const noexcept { return num_hubs_; }
     size_t num_vectors() const noexcept { return num_vectors_; }
+    size_t live_count() const noexcept { return live_count_; }
+    uint64_t next_ext_id() const noexcept { return next_ext_id_; }
     size_t dim() const noexcept { return dim_; }
+    size_t internal_dim() const noexcept { return internal_dim_; }
     size_t d_prefix() const noexcept { return d_prefix_; }
     uint32_t loaded_format_version() const noexcept { return loaded_format_version_; }
     bool hub_uses_turboslice() const noexcept { return hub_uses_turboslice_; }
+    bool is_reordered() const noexcept { return reordered_; }
+    bool is_mmapped() const noexcept { return mmap_region_ != nullptr && mmap_region_->is_open(); }
+    bool has_deletes() const noexcept { return has_deletes_; }
+    bool has_dynamic() const noexcept { return has_dynamic_; }
+    Metric metric() const noexcept { return metric_; }
+    float mips_max_norm() const noexcept { return mips_max_norm_; }
+    const float* mmapped_raw_fp32() const noexcept { return mmapped_raw_fp32_; }
     KernelKind hub_kernel() const noexcept { return hub_kernel_; }
     BuilderKind builder_kind() const noexcept { return cfg_.builder; }
+    uint64_t external_id(uint32_t internal_id) const noexcept { return ext_ids_[internal_id]; }
 
 private:
+    static constexpr uint32_t kInvalidId = std::numeric_limits<uint32_t>::max();
+
+    struct DeltaNode {
+        uint64_t ext_id = 0;
+        bool deleted = false;
+        std::vector<float> raw_orig;
+        std::vector<float> vec_internal;
+        std::vector<uint32_t> adj;
+    };
+
+    static void fill_sentinel_topk(Candidate* out_topk, uint32_t k) noexcept {
+        const uint32_t ck = std::clamp<uint32_t>(k, 1U, static_cast<uint32_t>(GraphQueryWorkspace::kMaxK));
+        for (uint32_t i = 0; i < ck; ++i) {
+            out_topk[i].dist = std::numeric_limits<float>::infinity();
+            out_topk[i].id = kInvalidId;
+        }
+    }
+
+    bool is_base_deleted(uint32_t internal_id) const noexcept {
+        if (!has_deletes_ || deleted_bitset_.empty()) return false;
+        return ((deleted_bitset_[internal_id >> 6] >> (internal_id & 63U)) & uint64_t{1}) != 0ULL;
+    }
+
+    bool is_unified_deleted(uint32_t uid) const noexcept {
+        if (uid < static_cast<uint32_t>(num_vectors_)) {
+            return is_base_deleted(uid);
+        }
+        const size_t di = static_cast<size_t>(uid) - num_vectors_;
+        return (di >= delta_nodes_.size()) || delta_nodes_[di].deleted;
+    }
+
+    bool is_ext_allowed(uint64_t eid, const uint64_t* allowed_bitset, size_t bitset_words) const noexcept {
+        const size_t w = static_cast<size_t>(eid >> 6);
+        if (w >= bitset_words) return false;
+        return ((allowed_bitset[w] >> (eid & 63U)) & uint64_t{1}) != 0ULL;
+    }
+
+    bool is_internal_allowed(uint32_t internal_id, const uint64_t* allowed_bitset, size_t bitset_words) const noexcept {
+        return is_ext_allowed(ext_ids_[internal_id], allowed_bitset, bitset_words);
+    }
+
+    size_t count_allowed_live(const uint64_t* allowed_bitset, size_t bitset_words) const noexcept {
+        const size_t max_words = (static_cast<size_t>(next_ext_id_) + 63U) / 64U;
+        const size_t lim = std::min(bitset_words, max_words);
+        size_t total = 0;
+        for (size_t w = 0; w < lim; ++w) {
+            uint64_t word = allowed_bitset[w];
+            if (w + 1 == max_words) {
+                const uint32_t tail = static_cast<uint32_t>(next_ext_id_ & 63U);
+                if (tail != 0U) {
+                    word &= (uint64_t{1} << tail) - 1ULL;
+                }
+            }
+            if (!has_deletes_ && !has_dynamic_ && ext_to_int_.size() == num_vectors_) {
+                total += static_cast<size_t>(__builtin_popcountll(word));
+            } else {
+                while (word != 0ULL) {
+                    const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(word));
+                    word &= (word - 1ULL);
+                    const uint64_t eid = (static_cast<uint64_t>(w) << 6) | bit;
+                    if (eid < ext_to_int_.size()) {
+                        const uint32_t uid = ext_to_int_[static_cast<size_t>(eid)];
+                        if (uid != kInvalidId && !is_unified_deleted(uid)) {
+                            ++total;
+                        }
+                    }
+                }
+            }
+        }
+        return total;
+    }
+
+    // Core compile-time specialized graph search (Pillar 3).
+    // When <HasFilter=false, HasDeletes=false>, zero filter/tombstone branches exist in the inner loops!
+    template <bool HasFilter, bool HasDeletes>
+    GraphQueryStats search_impl(const float* query,
+                                uint64_t query_id,
+                                const uint64_t* allowed_bitset,
+                                size_t bitset_words,
+                                const GraphSearchConfig& cfg,
+                                GraphQueryWorkspace& ws,
+                                Candidate* out_topk,
+                                const float* optional_raw_fp32) const noexcept {
+        GraphQueryStats st;
+        const auto t0 = std::chrono::steady_clock::now();
+
+        const uint32_t k = std::clamp<uint32_t>(
+            cfg.k, 1U, static_cast<uint32_t>(GraphQueryWorkspace::kMaxK));
+        if (num_vectors_ == 0) {
+            fill_sentinel_topk(out_topk, k);
+            return st;
+        }
+        const uint32_t ef_max = std::clamp<uint32_t>(
+            std::max<uint32_t>(k, cfg.ef_max), 1U, static_cast<uint32_t>(GraphQueryWorkspace::kMaxEf));
+        const uint32_t ef_min = std::clamp<uint32_t>(std::max<uint32_t>(k, cfg.ef_min), 1U, ef_max);
+        const uint32_t ef_cap = ef_max;
+        const size_t d_pad = codec_.d_pad();
+
+        // Prepare query in internal metric space (L2: zero copy!).
+        const float* q_for_codec = query;
+        float q_norm_sq = 0.0f;
+        float q_is_zero = 0.0f;
+        if (metric_ != Metric::L2) {
+            transform_vector_to_internal(query, orig_dim_, metric_, mips_max_norm_,
+                                         true, ws.q_internal.data());
+            q_for_codec = ws.q_internal.data();
+            if (metric_ == Metric::IP) {
+                q_norm_sq = compute_vec_norm_sq(query, orig_dim_);
+            } else {
+                q_is_zero = (compute_vec_norm(query, orig_dim_) < 1e-12f) ? 1.0f : 0.0f;
+            }
+        }
+
+        // Direct exact/quantized low-selectivity filter fast path (Pillar 3).
+        if constexpr (HasFilter) {
+            const size_t allowed_count = count_allowed_live(allowed_bitset, bitset_words);
+            if (allowed_count == 0) {
+                fill_sentinel_topk(out_topk, k);
+                const auto t1 = std::chrono::steady_clock::now();
+                st.latency_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+                return st;
+            }
+            const double selectivity =
+                (live_count_ > 0) ? (static_cast<double>(allowed_count) / static_cast<double>(live_count_)) : 0.0;
+            if (selectivity < 0.015 || allowed_count <= std::max<size_t>(512U, static_cast<size_t>(ef_max) * 4U)) {
+                return search_filtered_direct_scan(
+                    query, q_for_codec, q_norm_sq, q_is_zero, query_id,
+                    allowed_bitset, bitset_words, cfg, ws, out_topk, optional_raw_fp32, st, t0);
+            }
+        }
+
+        const bool is_high_d = (d_pad >= 512U);
+        const uint32_t eff_ef_min =
+            is_high_d ? std::max<uint32_t>(ef_min, (ef_max * 3U) / 4U)
+                      : std::max<uint32_t>(ef_min, (ef_max * 3U) / 10U);
+        const uint32_t eff_patience =
+            is_high_d ? std::max<uint32_t>(cfg.patience, ef_max / 2U)
+                      : std::max<uint32_t>(cfg.patience, ef_max / 8U);
+        const uint32_t watch_k = ef_cap;
+        PrefilterMode eff_prefilter = cfg.prefilter;
+        if (eff_prefilter == PrefilterMode::Auto) {
+            if (cfg.direct_cold == DirectCold4BitMode::On) {
+                eff_prefilter = PrefilterMode::None;
+            } else if (cfg.direct_cold == DirectCold4BitMode::Off && d_pad >= 512) {
+                eff_prefilter = PrefilterMode::TurboSlice;
+            } else if (cfg.direct_cold == DirectCold4BitMode::Off) {
+                eff_prefilter = PrefilterMode::Plane0;
+            } else {
+                eff_prefilter = (d_pad >= 512) ? PrefilterMode::TurboSlice : PrefilterMode::None;
+            }
+        }
+        const bool use_turboslice = (eff_prefilter == PrefilterMode::TurboSlice) && (d_pad >= 128);
+        const bool use_plane0_cold = (eff_prefilter == PrefilterMode::Plane0);
+        const size_t prefix_dims = use_turboslice
+                                       ? ((d_prefix_ > 0 && d_prefix_ < d_pad)
+                                              ? d_prefix_
+                                              : std::min<size_t>(kTurboSlicePrefixDims, d_pad / 2))
+                                       : 0U;
+        const size_t prefix_chunks = prefix_dims / 64;
+        const float slice_std_factor =
+            (use_turboslice && prefix_dims > 0 && prefix_dims < d_pad)
+                ? std::sqrt(static_cast<float>(d_pad - prefix_dims) /
+                            (static_cast<float>(d_pad) * static_cast<float>(prefix_dims)))
+                : 0.0f;
+
+        ws.visited.reset();
+
+        const QueryQuantized qq = codec_.prepare_query_i8(
+            q_for_codec, query_id, cfg.b_q, cfg.legacy_deterministic_mode,
+            ws.q_rot.data(), ws.q_u.data(), ws.q_i8.data(), prefix_dims);
+
+        const KernelKind eff_kernel = resolve_kernel(cfg.kernel, d_pad);
+        const bool hub_can_fastscan = (!hub_uses_turboslice_ && !hub_fastscan_.empty() &&
+                                       hub_kernel_ == KernelKind::Split256);
+        const bool hub_can_vpop = (!hub_uses_turboslice_ && !hub_words_.empty() &&
+                                   hub_kernel_ == KernelKind::Vpopcnt);
+
+        if ((eff_kernel == KernelKind::Split256 && !hub_uses_turboslice_) || hub_can_fastscan) {
+            build_fastscan_lut(ws.q_u.data(), d_pad, ws.lut_fastscan.data());
+        }
+        if (use_plane0_cold || hub_can_vpop || (eff_prefilter == PrefilterMode::Plane0 && num_hubs_ > 0)) {
+            build_query_bitplanes(ws.q_u.data(), d_pad, cfg.b_q, ws.q_planes.data());
+        }
+
+        const float delta_q = qq.delta_q;
+        const float v_l = qq.v_l;
+        const float s_q_f = static_cast<float>(qq.s_q);
+        const float d_pad_f = static_cast<float>(d_pad);
+        const float inv_sqrt_d = qq.inv_sqrt_d;
+        const float norm_q = qq.norm_q;
+        const float g_add = qq.g_add;
+        const float gate_scale = cfg.gate_gamma * norm_q;
+
+        uint32_t beam_len = 0;
+        uint32_t first_unexpanded = 0;
+
+        auto insert_beam = [&](float d2_ex, uint32_t id) noexcept -> bool {
+            if (ef_cap == 0U || ef_cap > GraphQueryWorkspace::kMaxEf) return false;
+            if (beam_len >= ef_cap) {
+                const size_t last_idx = static_cast<size_t>(ef_cap - 1U);
+                if (!beam_better(d2_ex, id, ws.beam[last_idx])) return false;
+                size_t lo = 0;
+                size_t hi = last_idx;
+                while (lo < hi) {
+                    const size_t mid = lo + ((hi - lo) >> 1);
+                    if (beam_better(d2_ex, id, ws.beam[mid])) hi = mid;
+                    else lo = mid + 1;
+                }
+                if (lo < last_idx) {
+                    std::memmove(&ws.beam[lo + 1], &ws.beam[lo], (last_idx - lo) * sizeof(BeamEntry));
+                }
+                ws.beam[lo].set(d2_ex, id);
+                if (lo < static_cast<size_t>(first_unexpanded)) first_unexpanded = static_cast<uint32_t>(lo);
+                return lo < static_cast<size_t>(watch_k);
+            }
+            const size_t len = static_cast<size_t>(beam_len);
+            size_t lo = 0;
+            size_t hi = len;
+            while (lo < hi) {
+                const size_t mid = lo + ((hi - lo) >> 1);
+                if (beam_better(d2_ex, id, ws.beam[mid])) hi = mid;
+                else lo = mid + 1;
+            }
+            if (lo < len) {
+                std::memmove(&ws.beam[lo + 1], &ws.beam[lo], (len - lo) * sizeof(BeamEntry));
+            }
+            ws.beam[lo].set(d2_ex, id);
+            ++beam_len;
+            if (lo < static_cast<size_t>(first_unexpanded)) first_unexpanded = static_cast<uint32_t>(lo);
+            return lo < static_cast<size_t>(watch_k);
+        };
+
+        auto eval_stage1 = [&](float f_add, float f_rescale, uint16_t pop_b, int32_t s_int) noexcept -> float {
+            const float f_rescale_q = f_rescale * norm_q;
+            const float pop_term = static_cast<float>(2 * static_cast<int32_t>(pop_b)) - d_pad_f;
+            const float s_term = static_cast<float>(2 * s_int) - s_q_f;
+            const float ip_hat = inv_sqrt_d * (delta_q * s_term + v_l * pop_term);
+            return f_add + g_add + f_rescale_q * ip_hat;
+        };
+
+        auto prefetch_cand4 = [&](uint32_t id) noexcept {
+#if defined(__SSE__) || defined(__x86_64__)
+            const char* np = reinterpret_cast<const char*>(codec_.vec_nibbles(id));
+            _mm_prefetch(np, _MM_HINT_T0);
+            if (prefix_dims >= 128U) _mm_prefetch(np + 64, _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(codec_.f_add_ptr(id)), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(codec_.f_rescale_ex_ptr(id)), _MM_HINT_T0);
+#else
+            (void)id;
+#endif
+        };
+
+        auto node_admissible = [&](uint32_t id) noexcept -> bool {
+            if constexpr (HasDeletes) {
+                if (is_base_deleted(id)) return false;
+            }
+            if constexpr (HasFilter) {
+                if (!is_internal_allowed(id, allowed_bitset, bitset_words)) return false;
+            }
+            (void)id;
+            return true;
+        };
+
+        auto score_unvis_list = [&](const uint32_t* ids, uint32_t cnt,
+                                    bool beam_full_now, float beam_worst_now,
+                                    bool& topk_changed_flag) noexcept {
+            const uint32_t pf_init = std::min<uint32_t>(4U, cnt);
+            for (uint32_t i = 0; i < pf_init; ++i) prefetch_cand4(ids[i]);
+            for (uint32_t i = 0; i < cnt; ++i) {
+                if (i + 4U < cnt) prefetch_cand4(ids[i + 4U]);
+                const uint32_t cid = ids[i];
+                ++st.stage1_scored;
+                float d2_ex = 0.0f;
+                if (use_turboslice) {
+                    const float cur_worst =
+                        (beam_len >= ef_cap && ef_cap > 0U && ef_cap <= GraphQueryWorkspace::kMaxEf)
+                            ? ws.beam[ef_cap - 1U].dist
+                            : beam_worst_now;
+                    const bool full_now = beam_full_now || (beam_len >= ef_cap);
+                    if (!codec_.refine_turboslice_nibbles(cid, qq, ws.q_i8.data(),
+                                                          prefix_chunks, cfg.slice_z,
+                                                          slice_std_factor, full_now,
+                                                          cur_worst, d2_ex)) {
+                        continue;
+                    }
+                } else {
+                    d2_ex = codec_.refine_stage2_nibbles(cid, qq, ws.q_i8.data());
+                }
+                ++st.stage2_refined;
+                if (beam_len >= ef_cap && ef_cap > 0U && ef_cap <= GraphQueryWorkspace::kMaxEf) {
+                    if (d2_ex > ws.beam[ef_cap - 1U].dist) continue;
+                }
+                if (insert_beam(d2_ex, cid)) topk_changed_flag = true;
+            }
+        };
+
+        // Predicate-aware entry point seeding.
+        if constexpr (!HasFilter && !HasDeletes) {
+            (void)ws.visited.test_and_set(ep_);
+            const float d2_ep = codec_.refine_stage2_nibbles(ep_, qq, ws.q_i8.data());
+            (void)insert_beam(d2_ep, ep_);
+            ++st.stage1_scored;
+            ++st.stage2_refined;
+        } else {
+            uint32_t seeded = 0;
+            if (node_admissible(ep_)) {
+                (void)ws.visited.test_and_set(ep_);
+                const float d2_ep = codec_.refine_stage2_nibbles(ep_, qq, ws.q_i8.data());
+                (void)insert_beam(d2_ep, ep_);
+                ++st.stage1_scored;
+                ++st.stage2_refined;
+                ++seeded;
+            }
+            const size_t stride = std::max<size_t>(1, num_vectors_ / 32U);
+            for (size_t id = 0; id < num_vectors_ && seeded < 16U; id += stride) {
+                const uint32_t uid = static_cast<uint32_t>(id);
+                if (node_admissible(uid) && !ws.visited.test_and_set(uid)) {
+                    const float d2 = codec_.refine_stage2_nibbles(uid, qq, ws.q_i8.data());
+                    (void)insert_beam(d2, uid);
+                    ++st.stage1_scored;
+                    ++st.stage2_refined;
+                    ++seeded;
+                }
+            }
+            if (seeded == 0) {
+                for (size_t id = 0; id < num_vectors_ && seeded < 8U; ++id) {
+                    const uint32_t uid = static_cast<uint32_t>(id);
+                    if (node_admissible(uid) && !ws.visited.test_and_set(uid)) {
+                        const float d2 = codec_.refine_stage2_nibbles(uid, qq, ws.q_i8.data());
+                        (void)insert_beam(d2, uid);
+                        ++st.stage1_scored;
+                        ++st.stage2_refined;
+                        ++seeded;
+                    }
+                }
+            }
+        }
+
+        uint32_t no_improve_hops = 0;
+        float best_kth_dist = std::numeric_limits<float>::infinity();
+        const size_t num_words = codec_.num_words();
+        const size_t num_groups4 = codec_.num_groups4();
+
+        while (st.hops < ef_max) {
+            while (first_unexpanded < beam_len && ws.beam[first_unexpanded].is_expanded()) {
+                ++first_unexpanded;
+            }
+            if (first_unexpanded >= beam_len) break;
+            const uint32_t pick = first_unexpanded;
+
+            if (cfg.adaptive_ef && st.hops >= eff_ef_min && no_improve_hops >= eff_patience &&
+                beam_len >= ef_cap && beam_len >= k &&
+                ws.beam[pick].dist > ws.beam[k - 1U].dist) {
+                break;
+            }
+
+            ws.beam[pick].mark_expanded();
+            const uint32_t u = ws.beam[pick].id();
+            ++first_unexpanded;
+            ++st.hops;
+            bool topk_changed = false;
+            const uint32_t prev_beam_len = beam_len;
+
+            const bool beam_full = (beam_len >= ef_cap && ef_cap > 0U && ef_cap <= GraphQueryWorkspace::kMaxEf);
+            const float beam_worst = beam_full ? ws.beam[ef_cap - 1U].dist
+                                               : std::numeric_limits<float>::infinity();
+
+            if constexpr (!HasFilter && !HasDeletes) {
+                // PURE ZERO-OVERHEAD STATIC PATH (identical to BitStrata v4.2).
+                const int32_t hslot = hub_slot_[u];
+                if (hslot >= 0) {
+                    ++st.hub_hits;
+                    const size_t h = static_cast<size_t>(hslot);
+                    const HubMetaBlock& hm = hub_meta_[h];
+                    const uint32_t deg = static_cast<uint32_t>(hm.valid_deg);
+
+                    if (hub_can_fastscan && !use_turboslice && eff_prefilter != PrefilterMode::None) {
+                        scan_block32_zen4_split256(hub_fastscan_.data() + h * num_groups4 * 16,
+                                                   num_groups4, ws.lut_fastscan.data(), ws.s_int);
+                        uint32_t surv_count = 0;
+                        for (uint32_t lane = 0; lane < deg; ++lane) {
+                            const uint32_t nb = hm.neighbor_ids[lane];
+                            if (ws.visited.test_and_set(nb)) continue;
+                            ++st.stage1_scored;
+                            const float d2_hat = eval_stage1(hm.f_add[lane], hm.f_rescale[lane],
+                                                             hm.popcnt_b[lane], ws.s_int[lane]);
+                            const float gate = beam_worst + gate_scale * hm.f_error_base[lane];
+                            if (d2_hat < gate && surv_count < 32U) ws.surv_ids[surv_count++] = nb;
+                        }
+                        const uint32_t pf_init = std::min<uint32_t>(4U, surv_count);
+                        for (uint32_t s = 0; s < pf_init; ++s) prefetch_cand4(ws.surv_ids[s]);
+                        for (uint32_t s = 0; s < surv_count; ++s) {
+                            if (s + 4U < surv_count) prefetch_cand4(ws.surv_ids[s + 4U]);
+                            const uint32_t cid = ws.surv_ids[s];
+                            const float d2_ex = codec_.refine_stage2_nibbles(cid, qq, ws.q_i8.data());
+                            ++st.stage2_refined;
+                            if (beam_len >= ef_cap && ef_cap > 0U && ef_cap <= GraphQueryWorkspace::kMaxEf) {
+                                if (d2_ex > ws.beam[ef_cap - 1U].dist) continue;
+                            }
+                            if (insert_beam(d2_ex, cid)) topk_changed = true;
+                        }
+                    } else if (hub_can_vpop && use_plane0_cold) {
+                        scan_block32_avx512_vpopcnt(hub_words_.data() + h * 32 * num_words,
+                                                    num_words, ws.q_planes.data(), cfg.b_q, ws.s_int);
+                        uint32_t surv_count = 0;
+                        for (uint32_t lane = 0; lane < deg; ++lane) {
+                            const uint32_t nb = hm.neighbor_ids[lane];
+                            if (ws.visited.test_and_set(nb)) continue;
+                            ++st.stage1_scored;
+                            const float d2_hat = eval_stage1(hm.f_add[lane], hm.f_rescale[lane],
+                                                             hm.popcnt_b[lane], ws.s_int[lane]);
+                            const float gate = beam_worst + gate_scale * hm.f_error_base[lane];
+                            if (d2_hat < gate && surv_count < 32U) ws.surv_ids[surv_count++] = nb;
+                        }
+                        const uint32_t pf_init = std::min<uint32_t>(4U, surv_count);
+                        for (uint32_t s = 0; s < pf_init; ++s) prefetch_cand4(ws.surv_ids[s]);
+                        for (uint32_t s = 0; s < surv_count; ++s) {
+                            if (s + 4U < surv_count) prefetch_cand4(ws.surv_ids[s + 4U]);
+                            const uint32_t cid = ws.surv_ids[s];
+                            const float d2_ex = codec_.refine_stage2_nibbles(cid, qq, ws.q_i8.data());
+                            ++st.stage2_refined;
+                            if (beam_len >= ef_cap && ef_cap > 0U && ef_cap <= GraphQueryWorkspace::kMaxEf) {
+                                if (d2_ex > ws.beam[ef_cap - 1U].dist) continue;
+                            }
+                            if (insert_beam(d2_ex, cid)) topk_changed = true;
+                        }
+                    } else if (use_plane0_cold) {
+                        uint32_t unvis_cnt = 0;
+                        for (uint32_t lane = 0; lane < deg; ++lane) {
+                            const uint32_t nb = hm.neighbor_ids[lane];
+                            if (!ws.visited.test_and_set(nb) && unvis_cnt < 32U) ws.unvis_buf[unvis_cnt++] = nb;
+                        }
+                        uint32_t surv_count = 0;
+                        for (uint32_t i = 0; i < unvis_cnt; ++i) {
+                            const uint32_t nb = ws.unvis_buf[i];
+                            ++st.stage1_scored;
+                            const int32_t s_nb = codec_.score_single_plane0_vpop(nb, ws.q_planes.data(), cfg.b_q);
+                            const float d2_hat = eval_stage1(codec_.f_add(nb), codec_.f_rescale(nb),
+                                                             codec_.popcnt_b(nb), s_nb);
+                            const float gate = beam_worst + gate_scale * codec_.f_error_base(nb);
+                            if (d2_hat < gate && surv_count < 32U) ws.surv_ids[surv_count++] = nb;
+                        }
+                        const uint32_t pf_init = std::min<uint32_t>(4U, surv_count);
+                        for (uint32_t s = 0; s < pf_init; ++s) prefetch_cand4(ws.surv_ids[s]);
+                        for (uint32_t s = 0; s < surv_count; ++s) {
+                            if (s + 4U < surv_count) prefetch_cand4(ws.surv_ids[s + 4U]);
+                            const uint32_t cid = ws.surv_ids[s];
+                            const float d2_ex = codec_.refine_stage2_nibbles(cid, qq, ws.q_i8.data());
+                            ++st.stage2_refined;
+                            if (beam_len >= ef_cap && ef_cap > 0U && ef_cap <= GraphQueryWorkspace::kMaxEf) {
+                                if (d2_ex > ws.beam[ef_cap - 1U].dist) continue;
+                            }
+                            if (insert_beam(d2_ex, cid)) topk_changed = true;
+                        }
+                    } else {
+                        uint32_t unvis_cnt = 0;
+                        for (uint32_t lane = 0; lane < deg; ++lane) {
+                            const uint32_t nb = hm.neighbor_ids[lane];
+                            if (!ws.visited.test_and_set(nb) && unvis_cnt < 32U) ws.unvis_buf[unvis_cnt++] = nb;
+                        }
+                        score_unvis_list(ws.unvis_buf, unvis_cnt, beam_full, beam_worst, topk_changed);
+                    }
+                } else if (!use_plane0_cold) {
+                    const uint32_t deg = csr_.decode_neighbors(u, ws.nbr_buf);
+                    uint32_t unvis_cnt = 0;
+                    for (uint32_t j = 0; j < deg; ++j) {
+                        const uint32_t nb = ws.nbr_buf[j];
+                        if (!ws.visited.test_and_set(nb) && unvis_cnt < 64U) ws.unvis_buf[unvis_cnt++] = nb;
+                    }
+                    score_unvis_list(ws.unvis_buf, unvis_cnt, beam_full, beam_worst, topk_changed);
+                } else {
+                    const uint32_t deg = csr_.decode_neighbors(u, ws.nbr_buf);
+                    uint32_t unvis_cnt = 0;
+                    for (uint32_t j = 0; j < deg; ++j) {
+                        const uint32_t nb = ws.nbr_buf[j];
+                        if (!ws.visited.test_and_set(nb) && unvis_cnt < 64U) ws.unvis_buf[unvis_cnt++] = nb;
+                    }
+                    uint32_t surv_count = 0;
+                    for (uint32_t i = 0; i < unvis_cnt; ++i) {
+#if defined(__SSE__) || defined(__x86_64__)
+                        if (i + 2U < unvis_cnt) {
+                            _mm_prefetch(reinterpret_cast<const char*>(codec_.vec_words(ws.unvis_buf[i + 2U])), _MM_HINT_T0);
+                        }
+#endif
+                        const uint32_t nb = ws.unvis_buf[i];
+                        ++st.stage1_scored;
+                        const int32_t s_nb = codec_.score_single_plane0_vpop(nb, ws.q_planes.data(), cfg.b_q);
+                        const float d2_hat = eval_stage1(codec_.f_add(nb), codec_.f_rescale(nb),
+                                                         codec_.popcnt_b(nb), s_nb);
+                        const float gate = beam_worst + gate_scale * codec_.f_error_base(nb);
+                        if (d2_hat < gate && surv_count < 64U) ws.surv_ids[surv_count++] = nb;
+                    }
+                    const uint32_t pf_init = std::min<uint32_t>(4U, surv_count);
+                    for (uint32_t s = 0; s < pf_init; ++s) prefetch_cand4(ws.surv_ids[s]);
+                    for (uint32_t s = 0; s < surv_count; ++s) {
+                        if (s + 4U < surv_count) prefetch_cand4(ws.surv_ids[s + 4U]);
+                        const uint32_t cid = ws.surv_ids[s];
+                        const float d2_ex = codec_.refine_stage2_nibbles(cid, qq, ws.q_i8.data());
+                        ++st.stage2_refined;
+                        if (beam_len >= ef_cap && ef_cap > 0U && ef_cap <= GraphQueryWorkspace::kMaxEf) {
+                            if (d2_ex > ws.beam[ef_cap - 1U].dist) continue;
+                        }
+                        if (insert_beam(d2_ex, cid)) topk_changed = true;
+                    }
+                }
+            } else {
+                // Filtered and/or tombstone-aware expansion with bounded 2-hop predicate tunneling.
+                uint32_t deg = 0;
+                const int32_t hslot = hub_slot_[u];
+                if (hslot >= 0) {
+                    ++st.hub_hits;
+                    const HubMetaBlock& hm = hub_meta_[static_cast<size_t>(hslot)];
+                    deg = static_cast<uint32_t>(hm.valid_deg);
+                    std::memcpy(ws.nbr_buf, hm.neighbor_ids, deg * sizeof(uint32_t));
+                } else {
+                    deg = csr_.decode_neighbors(u, ws.nbr_buf);
+                }
+
+                uint32_t unvis_cnt = 0;
+                uint32_t tun_cnt = 0;
+                for (uint32_t j = 0; j < deg; ++j) {
+                    const uint32_t nb = ws.nbr_buf[j];
+                    if (ws.visited.test_and_set(nb)) continue;
+                    if (node_admissible(nb)) {
+                        if (unvis_cnt < 64U) ws.unvis_buf[unvis_cnt++] = nb;
+                    } else if (tun_cnt < 32U) {
+                        ws.tunnel_buf[tun_cnt++] = nb;
+                    }
+                }
+                // Include MERIT repair overlay edges if present after deletions.
+                if constexpr (HasDeletes) {
+                    if (u < extra_adj_.size()) {
+                        for (uint32_t nb : extra_adj_[u]) {
+                            if (nb >= num_vectors_ || ws.visited.test_and_set(nb)) continue;
+                            if (node_admissible(nb)) {
+                                if (unvis_cnt < 64U) ws.unvis_buf[unvis_cnt++] = nb;
+                            } else if (tun_cnt < 32U) {
+                                ws.tunnel_buf[tun_cnt++] = nb;
+                            }
+                        }
+                    }
+                }
+                // Bounded 2-hop tunneling through disallowed/deleted neighbors.
+                for (uint32_t ti = 0; ti < tun_cnt && unvis_cnt < 64U; ++ti) {
+                    const uint32_t tnode = ws.tunnel_buf[ti];
+                    uint32_t tdeg = 0;
+                    const int32_t th = hub_slot_[tnode];
+                    if (th >= 0) {
+                        const HubMetaBlock& thm = hub_meta_[static_cast<size_t>(th)];
+                        tdeg = static_cast<uint32_t>(thm.valid_deg);
+                        std::memcpy(ws.tunnel_nbr, thm.neighbor_ids, tdeg * sizeof(uint32_t));
+                    } else {
+                        tdeg = csr_.decode_neighbors(tnode, ws.tunnel_nbr);
+                    }
+                    for (uint32_t j = 0; j < tdeg && unvis_cnt < 64U; ++j) {
+                        const uint32_t nb2 = ws.tunnel_nbr[j];
+                        if (ws.visited.test_and_set(nb2)) continue;
+                        if (node_admissible(nb2)) {
+                            ws.unvis_buf[unvis_cnt++] = nb2;
+                        }
+                    }
+                }
+                score_unvis_list(ws.unvis_buf, unvis_cnt, beam_full, beam_worst, topk_changed);
+            }
+
+            if (beam_len >= k) {
+                const float cur_kth = ws.beam[k - 1U].dist;
+                const bool rel_improved = (cur_kth < best_kth_dist * (1.0f - 1e-4f));
+                if (rel_improved) best_kth_dist = cur_kth;
+                if (topk_changed || prev_beam_len < k || rel_improved) no_improve_hops = 0U;
+                else ++no_improve_hops;
+            } else {
+                no_improve_hops = 0U;
+            }
+        }
+
+        // Phase C: Reranking dispatch + metric distance conversion + external ID translation.
+        finalize_topk(query, q_norm_sq, q_is_zero, qq, beam_len, k, cfg, ws, out_topk, optional_raw_fp32);
+
+        const auto t1 = std::chrono::steady_clock::now();
+        st.latency_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+        return st;
+    }
+
+    void finalize_topk(const float* query, float q_norm_sq, float q_is_zero,
+                       const QueryQuantized& qq, uint32_t beam_len, uint32_t k,
+                       const GraphSearchConfig& cfg, GraphQueryWorkspace& ws,
+                       Candidate* out_topk, const float* optional_raw_fp32) const noexcept {
+        RerankMode eff_rerank = cfg.rerank_mode;
+        if (eff_rerank == RerankMode::Auto) {
+            if (cfg.rerank_k > 0) {
+                if (optional_raw_fp32 != nullptr) eff_rerank = RerankMode::Fp32;
+                else if (codec_.has_nested8()) eff_rerank = RerankMode::Nested8;
+                else eff_rerank = RerankMode::None;
+            } else {
+                eff_rerank = RerankMode::None;
+            }
+        }
+
+        if (cfg.rerank_k > 0 && eff_rerank == RerankMode::Fp32 && optional_raw_fp32 != nullptr) {
+            const uint32_t rerank_n = std::min<uint32_t>(beam_len, std::max<uint32_t>(k, cfg.rerank_k));
+            for (uint32_t i = 0; i < k; ++i) {
+                ws.topk[i].dist = std::numeric_limits<float>::infinity();
+                ws.topk[i].id = kInvalidId;
+            }
+            for (uint32_t i = 0; i < rerank_n; ++i) {
+                const uint32_t cid = ws.beam[i].id();
+                const uint64_t eid = ext_ids_[cid];
+                const float* raw_vec = optional_raw_fp32 + static_cast<size_t>(eid) * orig_dim_;
+                const float exact_d = (metric_ == Metric::L2)
+                    ? l2_sq_f32_simd(raw_vec, query, orig_dim_)
+                    : exact_metric_dist_from_raw(query, ws.q_internal.data(), q_is_zero, raw_vec, orig_dim_, metric_);
+                const uint32_t out_id = static_cast<uint32_t>(eid);
+                if (candidate_better(exact_d, out_id, ws.topk[k - 1])) {
+                    uint32_t pos = k - 1;
+                    while (pos > 0 && candidate_better(exact_d, out_id, ws.topk[pos - 1])) {
+                        ws.topk[pos] = ws.topk[pos - 1];
+                        --pos;
+                    }
+                    ws.topk[pos].dist = exact_d;
+                    ws.topk[pos].id = out_id;
+                }
+            }
+        } else if (cfg.rerank_k > 0 && eff_rerank == RerankMode::Nested8 && codec_.has_nested8()) {
+            const uint32_t rerank_n = std::min<uint32_t>(beam_len, std::max<uint32_t>(k, cfg.rerank_k));
+            for (uint32_t i = 0; i < k; ++i) {
+                ws.topk[i].dist = std::numeric_limits<float>::infinity();
+                ws.topk[i].id = kInvalidId;
+            }
+            for (uint32_t i = 0; i < rerank_n; ++i) {
+                const uint32_t cid = ws.beam[i].id();
+                const float n8_d2 = codec_.refine_nested8(cid, qq, ws.q_i8.data());
+                const float out_d = internal_l2_to_metric_dist(n8_d2, metric_, q_norm_sq, mips_max_norm_);
+                const uint32_t out_id = static_cast<uint32_t>(ext_ids_[cid]);
+                if (candidate_better(out_d, out_id, ws.topk[k - 1])) {
+                    uint32_t pos = k - 1;
+                    while (pos > 0 && candidate_better(out_d, out_id, ws.topk[pos - 1])) {
+                        ws.topk[pos] = ws.topk[pos - 1];
+                        --pos;
+                    }
+                    ws.topk[pos].dist = out_d;
+                    ws.topk[pos].id = out_id;
+                }
+            }
+        } else {
+            const uint32_t copy_n = std::min<uint32_t>(beam_len, k);
+            for (uint32_t i = 0; i < copy_n; ++i) {
+                ws.topk[i].dist = internal_l2_to_metric_dist(ws.beam[i].dist, metric_, q_norm_sq, mips_max_norm_);
+                ws.topk[i].id = static_cast<uint32_t>(ext_ids_[ws.beam[i].id()]);
+            }
+            for (uint32_t i = copy_n; i < k; ++i) {
+                ws.topk[i].dist = std::numeric_limits<float>::infinity();
+                ws.topk[i].id = kInvalidId;
+            }
+        }
+        std::memcpy(out_topk, ws.topk, static_cast<size_t>(k) * sizeof(Candidate));
+    }
+
+    // Ultra-low selectivity direct ctzll scan over allowed live IDs.
+    GraphQueryStats search_filtered_direct_scan(
+        const float* query, const float* q_for_codec, float q_norm_sq, float q_is_zero,
+        uint64_t query_id, const uint64_t* allowed_bitset, size_t bitset_words,
+        const GraphSearchConfig& cfg, GraphQueryWorkspace& ws,
+        Candidate* out_topk, const float* optional_raw_fp32,
+        GraphQueryStats& st, std::chrono::steady_clock::time_point t0) const noexcept {
+        const uint32_t k = std::clamp<uint32_t>(
+            cfg.k, 1U, static_cast<uint32_t>(GraphQueryWorkspace::kMaxK));
+        const QueryQuantized qq = codec_.prepare_query_i8(
+            q_for_codec, query_id, cfg.b_q, cfg.legacy_deterministic_mode,
+            ws.q_rot.data(), ws.q_u.data(), ws.q_i8.data(), 0);
+        const bool use_fp32 = (optional_raw_fp32 != nullptr && cfg.rerank_mode != RerankMode::None &&
+                               cfg.rerank_mode != RerankMode::Nested8);
+        const bool use_n8 = (!use_fp32 && codec_.has_nested8() && cfg.rerank_mode != RerankMode::None);
+
+        for (uint32_t i = 0; i < k; ++i) {
+            ws.topk[i].dist = std::numeric_limits<float>::infinity();
+            ws.topk[i].id = kInvalidId;
+        }
+
+        const size_t max_words = (static_cast<size_t>(next_ext_id_) + 63U) / 64U;
+        const size_t lim = std::min(bitset_words, max_words);
+        for (size_t w = 0; w < lim; ++w) {
+            uint64_t word = allowed_bitset[w];
+            if (w + 1 == max_words) {
+                const uint32_t tail = static_cast<uint32_t>(next_ext_id_ & 63U);
+                if (tail != 0U) word &= (uint64_t{1} << tail) - 1ULL;
+            }
+            while (word != 0ULL) {
+                const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(word));
+                word &= (word - 1ULL);
+                const uint64_t eid = (static_cast<uint64_t>(w) << 6) | bit;
+                if (eid >= ext_to_int_.size()) continue;
+                const uint32_t uid = ext_to_int_[static_cast<size_t>(eid)];
+                if (uid == kInvalidId || uid >= static_cast<uint32_t>(num_vectors_) || is_base_deleted(uid)) {
+                    continue;
+                }
+                ++st.stage1_scored;
+                ++st.stage2_refined;
+                float dist = 0.0f;
+                if (use_fp32) {
+                    const float* raw_vec = optional_raw_fp32 + static_cast<size_t>(eid) * orig_dim_;
+                    dist = (metric_ == Metric::L2)
+                        ? l2_sq_f32_simd(raw_vec, query, orig_dim_)
+                        : exact_metric_dist_from_raw(query, ws.q_internal.data(), q_is_zero, raw_vec, orig_dim_, metric_);
+                } else if (use_n8) {
+                    dist = internal_l2_to_metric_dist(
+                        codec_.refine_nested8(uid, qq, ws.q_i8.data()), metric_, q_norm_sq, mips_max_norm_);
+                } else {
+                    dist = internal_l2_to_metric_dist(
+                        codec_.refine_stage2_nibbles(uid, qq, ws.q_i8.data()), metric_, q_norm_sq, mips_max_norm_);
+                }
+                const uint32_t out_id = static_cast<uint32_t>(eid);
+                if (candidate_better(dist, out_id, ws.topk[k - 1])) {
+                    uint32_t pos = k - 1;
+                    while (pos > 0 && candidate_better(dist, out_id, ws.topk[pos - 1])) {
+                        ws.topk[pos] = ws.topk[pos - 1];
+                        --pos;
+                    }
+                    ws.topk[pos].dist = dist;
+                    ws.topk[pos].id = out_id;
+                }
+            }
+        }
+        std::memcpy(out_topk, ws.topk, static_cast<size_t>(k) * sizeof(Candidate));
+        const auto t1 = std::chrono::steady_clock::now();
+        st.latency_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+        return st;
+    }
+
+    // Dynamic search path handling base + delta nodes + tombstones + optional filter bitset.
+    template <bool HasFilter>
+    GraphQueryStats search_dynamic_one(const float* query, uint64_t query_id,
+                                       const uint64_t* allowed_bitset, size_t bitset_words,
+                                       const GraphSearchConfig& cfg, GraphQueryWorkspace& ws,
+                                       Candidate* out_topk, const float* optional_raw_fp32) const noexcept {
+        GraphQueryStats st;
+        const auto t0 = std::chrono::steady_clock::now();
+        const uint32_t k = std::clamp<uint32_t>(
+            cfg.k, 1U, static_cast<uint32_t>(GraphQueryWorkspace::kMaxK));
+        const uint32_t ef_max = std::clamp<uint32_t>(
+            std::max<uint32_t>(k, cfg.ef_max), 1U, static_cast<uint32_t>(GraphQueryWorkspace::kMaxEf));
+
+        float q_norm_sq = 0.0f;
+        float q_is_zero = 0.0f;
+        const float* q_int = query;
+        if (metric_ != Metric::L2) {
+            transform_vector_to_internal(query, orig_dim_, metric_, mips_max_norm_, true, ws.q_internal.data());
+            q_int = ws.q_internal.data();
+            if (metric_ == Metric::IP) q_norm_sq = compute_vec_norm_sq(query, orig_dim_);
+            else q_is_zero = (compute_vec_norm(query, orig_dim_) < 1e-12f) ? 1.0f : 0.0f;
+        }
+        const QueryQuantized qq = codec_.prepare_query_i8(
+            q_int, query_id, cfg.b_q, cfg.legacy_deterministic_mode,
+            ws.q_rot.data(), ws.q_u.data(), ws.q_i8.data(), 0);
+
+        // Compute base results via unified dynamic traversal (unified IDs -> ext_ids).
+        const uint32_t total_u = static_cast<uint32_t>(num_vectors_ + delta_nodes_.size());
+        auto uid_to_eid = [&](uint32_t uid) noexcept -> uint64_t {
+            if (uid < static_cast<uint32_t>(num_vectors_)) return ext_ids_[uid];
+            return delta_nodes_[static_cast<size_t>(uid) - num_vectors_].ext_id;
+        };
+        auto uid_admissible = [&](uint32_t uid) noexcept -> bool {
+            if (is_unified_deleted(uid)) return false;
+            if constexpr (HasFilter) {
+                if (!is_ext_allowed(uid_to_eid(uid), allowed_bitset, bitset_words)) return false;
+            }
+            return true;
+        };
+        auto score_uid = [&](uint32_t uid) noexcept -> float {
+            if (uid < static_cast<uint32_t>(num_vectors_)) {
+                return codec_.refine_stage2_nibbles(uid, qq, ws.q_i8.data());
+            }
+            const auto& dn = delta_nodes_[static_cast<size_t>(uid) - num_vectors_];
+            return l2_sq_f32_simd(dn.vec_internal.data(), q_int, internal_dim_);
+        };
+
+        std::vector<uint8_t> seen(total_u, 0);
+        uint32_t beam_len = 0;
+        auto push_beam = [&](float d, uint32_t uid) noexcept {
+            if (beam_len >= ef_max) {
+                if (!beam_better(d, uid, ws.beam[ef_max - 1U])) return;
+                size_t lo = 0, hi = ef_max - 1U;
+                while (lo < hi) {
+                    const size_t mid = lo + ((hi - lo) >> 1);
+                    if (beam_better(d, uid, ws.beam[mid])) hi = mid;
+                    else lo = mid + 1;
+                }
+                if (lo < ef_max - 1U) {
+                    std::memmove(&ws.beam[lo + 1], &ws.beam[lo], (ef_max - 1U - lo) * sizeof(BeamEntry));
+                }
+                ws.beam[lo].set(d, uid);
+            } else {
+                size_t lo = 0, hi = beam_len;
+                while (lo < hi) {
+                    const size_t mid = lo + ((hi - lo) >> 1);
+                    if (beam_better(d, uid, ws.beam[mid])) hi = mid;
+                    else lo = mid + 1;
+                }
+                if (lo < beam_len) {
+                    std::memmove(&ws.beam[lo + 1], &ws.beam[lo], (beam_len - lo) * sizeof(BeamEntry));
+                }
+                ws.beam[lo].set(d, uid);
+                ++beam_len;
+            }
+        };
+
+        // Seed medoid + sampled live base & delta entry points.
+        if (num_vectors_ > 0 && ep_ < total_u && uid_admissible(ep_)) {
+            seen[ep_] = 1;
+            push_beam(score_uid(ep_), ep_);
+        }
+        const size_t step = std::max<size_t>(1, total_u / 16U);
+        for (size_t u = 0; u < total_u && beam_len < 16U; u += step) {
+            const uint32_t uid = static_cast<uint32_t>(u);
+            if (!seen[uid] && uid_admissible(uid)) {
+                seen[uid] = 1;
+                push_beam(score_uid(uid), uid);
+            }
+        }
+        if (beam_len == 0) {
+            for (uint32_t uid = 0; uid < total_u && beam_len < 4U; ++uid) {
+                if (!seen[uid] && uid_admissible(uid)) {
+                    seen[uid] = 1;
+                    push_beam(score_uid(uid), uid);
+                }
+            }
+        }
+
+        uint32_t csr_tmp[64];
+        std::vector<uint32_t> nbrs;
+        while (st.hops < ef_max) {
+            uint32_t pick = beam_len;
+            for (uint32_t i = 0; i < beam_len; ++i) {
+                if (!ws.beam[i].is_expanded()) {
+                    pick = i;
+                    break;
+                }
+            }
+            if (pick >= beam_len) break;
+            ws.beam[pick].mark_expanded();
+            const uint32_t u = ws.beam[pick].id();
+            ++st.hops;
+
+            nbrs.clear();
+            gather_unified_neighbors(u, csr_tmp, nbrs);
+            for (uint32_t nb : nbrs) {
+                if (nb >= total_u || seen[nb]) continue;
+                seen[nb] = 1;
+                if (uid_admissible(nb)) {
+                    ++st.stage1_scored;
+                    ++st.stage2_refined;
+                    push_beam(score_uid(nb), nb);
+                } else {
+                    // 1-hop bridge through deleted/filtered vertex.
+                    uint32_t t_tmp[64];
+                    std::vector<uint32_t> tn;
+                    gather_unified_neighbors(nb, t_tmp, tn);
+                    for (uint32_t nb2 : tn) {
+                        if (nb2 >= total_u || seen[nb2]) continue;
+                        seen[nb2] = 1;
+                        if (uid_admissible(nb2)) {
+                            ++st.stage1_scored;
+                            ++st.stage2_refined;
+                            push_beam(score_uid(nb2), nb2);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Also scan all live delta nodes directly when small delta count guarantees exact recall on new inserts.
+        for (size_t di = 0; di < delta_nodes_.size(); ++di) {
+            const uint32_t uid = static_cast<uint32_t>(num_vectors_ + di);
+            if (!seen[uid] && uid_admissible(uid)) {
+                seen[uid] = 1;
+                push_beam(score_uid(uid), uid);
+            }
+        }
+
+        for (uint32_t i = 0; i < k; ++i) {
+            ws.topk[i].dist = std::numeric_limits<float>::infinity();
+            ws.topk[i].id = kInvalidId;
+        }
+        const uint32_t rerank_n = std::min<uint32_t>(beam_len, std::max<uint32_t>(k, cfg.rerank_k > 0 ? cfg.rerank_k : k));
+        for (uint32_t i = 0; i < rerank_n; ++i) {
+            const uint32_t uid = ws.beam[i].id();
+            const uint64_t eid = uid_to_eid(uid);
+            float dist = 0.0f;
+            if (uid >= static_cast<uint32_t>(num_vectors_)) {
+                const auto& dn = delta_nodes_[static_cast<size_t>(uid) - num_vectors_];
+                dist = (metric_ == Metric::L2)
+                    ? l2_sq_f32_simd(dn.raw_orig.data(), query, orig_dim_)
+                    : exact_metric_dist_from_raw(query, ws.q_internal.data(), q_is_zero, dn.raw_orig.data(), orig_dim_, metric_);
+            } else if (optional_raw_fp32 != nullptr && cfg.rerank_k > 0 && cfg.rerank_mode != RerankMode::None && cfg.rerank_mode != RerankMode::Nested8) {
+                const float* rv = optional_raw_fp32 + static_cast<size_t>(eid) * orig_dim_;
+                dist = (metric_ == Metric::L2)
+                    ? l2_sq_f32_simd(rv, query, orig_dim_)
+                    : exact_metric_dist_from_raw(query, ws.q_internal.data(), q_is_zero, rv, orig_dim_, metric_);
+            } else if (codec_.has_nested8() && cfg.rerank_k > 0 && cfg.rerank_mode != RerankMode::None) {
+                dist = internal_l2_to_metric_dist(codec_.refine_nested8(uid, qq, ws.q_i8.data()), metric_, q_norm_sq, mips_max_norm_);
+            } else {
+                dist = internal_l2_to_metric_dist(ws.beam[i].dist, metric_, q_norm_sq, mips_max_norm_);
+            }
+            const uint32_t out_id = static_cast<uint32_t>(eid);
+            if (candidate_better(dist, out_id, ws.topk[k - 1])) {
+                uint32_t pos = k - 1;
+                while (pos > 0 && candidate_better(dist, out_id, ws.topk[pos - 1])) {
+                    ws.topk[pos] = ws.topk[pos - 1];
+                    --pos;
+                }
+                ws.topk[pos].dist = dist;
+                ws.topk[pos].id = out_id;
+            }
+        }
+        std::memcpy(out_topk, ws.topk, static_cast<size_t>(k) * sizeof(Candidate));
+        const auto t1 = std::chrono::steady_clock::now();
+        st.latency_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+        return st;
+    }
+
+    size_t search_for_link(const float* raw_orig, const float* vec_internal,
+                           const GraphSearchConfig& sc, GraphQueryWorkspace& ws,
+                           Candidate* out_unified) const noexcept {
+        const uint32_t k = std::min<uint32_t>(sc.k, static_cast<uint32_t>(GraphQueryWorkspace::kMaxK));
+        const uint32_t total_u = static_cast<uint32_t>(num_vectors_ + delta_nodes_.size());
+        if (total_u == 0) return 0;
+
+        const QueryQuantized qq = codec_.prepare_query_i8(
+            vec_internal, 0xD1A70ULL, 4U, false,
+            ws.q_rot.data(), ws.q_u.data(), ws.q_i8.data(), 0);
+        auto score_uid = [&](uint32_t uid) noexcept -> float {
+            if (uid < static_cast<uint32_t>(num_vectors_)) {
+                return codec_.refine_stage2_nibbles(uid, qq, ws.q_i8.data());
+            }
+            const auto& dn = delta_nodes_[static_cast<size_t>(uid) - num_vectors_];
+            return l2_sq_f32_simd(dn.vec_internal.data(), vec_internal, internal_dim_);
+        };
+        (void)raw_orig;
+
+        std::vector<uint8_t> seen(total_u, 0);
+        uint32_t beam_len = 0;
+        const uint32_t ef_cap = std::min<uint32_t>(sc.ef_max, static_cast<uint32_t>(GraphQueryWorkspace::kMaxEf));
+        auto push_b = [&](float d, uint32_t uid) noexcept {
+            if (beam_len >= ef_cap) {
+                if (!beam_better(d, uid, ws.beam[ef_cap - 1U])) return;
+                size_t lo = 0, hi = ef_cap - 1U;
+                while (lo < hi) {
+                    const size_t mid = lo + ((hi - lo) >> 1);
+                    if (beam_better(d, uid, ws.beam[mid])) hi = mid;
+                    else lo = mid + 1;
+                }
+                if (lo < ef_cap - 1U) {
+                    std::memmove(&ws.beam[lo + 1], &ws.beam[lo], (ef_cap - 1U - lo) * sizeof(BeamEntry));
+                }
+                ws.beam[lo].set(d, uid);
+            } else {
+                size_t lo = 0, hi = beam_len;
+                while (lo < hi) {
+                    const size_t mid = lo + ((hi - lo) >> 1);
+                    if (beam_better(d, uid, ws.beam[mid])) hi = mid;
+                    else lo = mid + 1;
+                }
+                if (lo < beam_len) {
+                    std::memmove(&ws.beam[lo + 1], &ws.beam[lo], (beam_len - lo) * sizeof(BeamEntry));
+                }
+                ws.beam[lo].set(d, uid);
+                ++beam_len;
+            }
+        };
+
+        if (num_vectors_ > 0 && ep_ < total_u) {
+            seen[ep_] = 1;
+            push_b(score_uid(ep_), ep_);
+        }
+        uint32_t hops = 0;
+        uint32_t csr_tmp[64];
+        std::vector<uint32_t> nbrs;
+        while (hops < ef_cap) {
+            uint32_t pick = beam_len;
+            for (uint32_t i = 0; i < beam_len; ++i) {
+                if (!ws.beam[i].is_expanded()) { pick = i; break; }
+            }
+            if (pick >= beam_len) break;
+            ws.beam[pick].mark_expanded();
+            const uint32_t u = ws.beam[pick].id();
+            ++hops;
+            nbrs.clear();
+            gather_unified_neighbors(u, csr_tmp, nbrs);
+            for (uint32_t nb : nbrs) {
+                if (nb >= total_u || seen[nb]) continue;
+                seen[nb] = 1;
+                if (!is_unified_deleted(nb)) push_b(score_uid(nb), nb);
+            }
+        }
+        const uint32_t out_n = std::min<uint32_t>(beam_len, k);
+        for (uint32_t i = 0; i < out_n; ++i) {
+            out_unified[i].id = ws.beam[i].id();
+            out_unified[i].dist = ws.beam[i].dist;
+        }
+        return static_cast<size_t>(out_n);
+    }
+
+    void ensure_mutable_overlay() {
+        if (extra_adj_.empty() && num_vectors_ > 0) {
+            extra_adj_.resize(num_vectors_);
+        }
+    }
+
+    void gather_unified_neighbors(uint32_t uid, uint32_t* csr_tmp,
+                                  std::vector<uint32_t>& out) const {
+        if (uid < static_cast<uint32_t>(num_vectors_)) {
+            const int32_t hs = hub_slot_[uid];
+            if (hs >= 0) {
+                const HubMetaBlock& hm = hub_meta_[static_cast<size_t>(hs)];
+                for (uint32_t l = 0; l < static_cast<uint32_t>(hm.valid_deg); ++l) {
+                    out.push_back(hm.neighbor_ids[l]);
+                }
+            } else {
+                const uint32_t deg = csr_.decode_neighbors(uid, csr_tmp);
+                for (uint32_t j = 0; j < deg; ++j) out.push_back(csr_tmp[j]);
+            }
+            if (uid < extra_adj_.size()) {
+                for (uint32_t nb : extra_adj_[uid]) out.push_back(nb);
+            }
+        } else {
+            const size_t di = static_cast<size_t>(uid) - num_vectors_;
+            if (di < delta_nodes_.size()) {
+                for (uint32_t nb : delta_nodes_[di].adj) out.push_back(nb);
+            }
+        }
+    }
+
+    void add_overlay_edge(uint32_t u, uint32_t v, uint32_t max_r) {
+        if (u == v) return;
+        const size_t max_extra = std::max<size_t>(16U, max_r);
+        if (u < static_cast<uint32_t>(num_vectors_)) {
+            if (u >= extra_adj_.size()) return;
+            auto& lst = extra_adj_[u];
+            if (std::find(lst.begin(), lst.end(), v) == lst.end()) {
+                if (lst.size() < max_extra) lst.push_back(v);
+                else lst[static_cast<size_t>(v) % max_extra] = v;
+            }
+        } else {
+            const size_t di = static_cast<size_t>(u) - num_vectors_;
+            if (di >= delta_nodes_.size()) return;
+            auto& lst = delta_nodes_[di].adj;
+            if (std::find(lst.begin(), lst.end(), v) == lst.end()) {
+                if (lst.size() < max_extra) lst.push_back(v);
+                else lst[static_cast<size_t>(v) % max_extra] = v;
+            }
+        }
+    }
+
+    void build_hubs_and_csr(const std::vector<std::vector<uint32_t>>& adj) {
+        std::vector<uint32_t> indeg(num_vectors_, 0);
+        for (size_t u = 0; u < num_vectors_; ++u) {
+            for (uint32_t nb : adj[u]) ++indeg[nb];
+        }
+        std::vector<uint32_t> order(num_vectors_);
+        std::iota(order.begin(), order.end(), 0U);
+        std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+            if (indeg[a] != indeg[b]) return indeg[a] > indeg[b];
+            return a < b;
+        });
+
+        const float clamped_ratio = std::clamp(cfg_.hub_ratio, 0.0f, 1.0f);
+        const size_t target_hubs = std::min(
+            num_vectors_, static_cast<size_t>(std::llround(static_cast<double>(num_vectors_) * clamped_ratio)));
+
+        hub_slot_.allocate(num_vectors_);
+        for (size_t id = 0; id < num_vectors_; ++id) hub_slot_[id] = -1;
+
+        std::vector<uint32_t> chosen_hubs;
+        chosen_hubs.reserve(target_hubs);
+        for (size_t i = 0; i < num_vectors_ && chosen_hubs.size() < target_hubs; ++i) {
+            const uint32_t v = order[i];
+            if (adj[v].size() <= 32U) chosen_hubs.push_back(v);
+        }
+        num_hubs_ = chosen_hubs.size();
+        hub_meta_.allocate(num_hubs_);
+
+        const size_t num_words = codec_.num_words();
+        const size_t num_groups4 = codec_.num_groups4();
+        if (hub_uses_turboslice_) {
+            hub_fastscan_.reset();
+            hub_words_.reset();
+        } else if (hub_kernel_ == KernelKind::Split256) {
+            hub_fastscan_.allocate(num_hubs_ * num_groups4 * 16);
+            hub_words_.reset();
+        } else {
+            hub_words_.allocate(num_hubs_ * 32 * num_words);
+            hub_fastscan_.reset();
+        }
+
+        for (size_t h = 0; h < num_hubs_; ++h) {
+            const uint32_t v = chosen_hubs[h];
+            hub_slot_[v] = static_cast<int32_t>(h);
+            HubMetaBlock& hm = hub_meta_[h];
+            const auto& nbrs = adj[v];
+            const uint32_t deg = static_cast<uint32_t>(std::min<size_t>(nbrs.size(), 32));
+            hm.valid_deg = static_cast<uint8_t>(deg);
+
+            for (uint32_t lane = 0; lane < deg; ++lane) {
+                const uint32_t nb = nbrs[lane];
+                hm.neighbor_ids[lane] = nb;
+                hm.f_add[lane] = codec_.f_add(nb);
+                hm.f_rescale[lane] = codec_.f_rescale(nb);
+                hm.f_error_base[lane] = codec_.f_error_base(nb);
+                hm.popcnt_b[lane] = codec_.popcnt_b(nb);
+
+                if (!hub_uses_turboslice_) {
+                    const uint64_t* src_w = codec_.vec_words(nb);
+                    if (hub_kernel_ == KernelKind::Split256) {
+                        uint8_t* blk_fs = hub_fastscan_.data() + h * num_groups4 * 16;
+                        const bool is_high = (lane >= 16);
+                        const size_t byte_off = is_high ? (lane - 16) : lane;
+                        const uint32_t shift = is_high ? 4U : 0U;
+                        for (size_t g = 0; g < num_groups4; ++g) {
+                            const size_t bi = g * 4;
+                            const uint64_t w = src_w[bi >> 6];
+                            const uint32_t bit_off = static_cast<uint32_t>(bi & 63);
+                            const uint8_t nib = static_cast<uint8_t>((w >> bit_off) & 0x0FULL);
+                            blk_fs[g * 16 + byte_off] |= static_cast<uint8_t>(nib << shift);
+                        }
+                    } else {
+                        uint64_t* dst_w = hub_words_.data() + (h * 32 + lane) * num_words;
+                        std::memcpy(dst_w, src_w, num_words * sizeof(uint64_t));
+                    }
+                }
+            }
+            for (uint32_t lane = deg; lane < 32; ++lane) hm.neighbor_ids[lane] = kInvalidId;
+        }
+
+        std::vector<std::vector<uint32_t>> cold_adj(num_vectors_);
+        for (size_t u = 0; u < num_vectors_; ++u) {
+            if (hub_slot_[u] < 0) cold_adj[u] = adj[u];
+        }
+        csr_.build(cold_adj);
+    }
+
+    void validate_hub_and_ids() const {
+        if (hub_slot_.size() != num_vectors_) throw std::runtime_error("Corrupt hub_slot size mismatch");
+        if (hub_meta_.size() != num_hubs_) throw std::runtime_error("Corrupt hub_meta size mismatch");
+        if (ext_ids_.size() != num_vectors_) throw std::runtime_error("Corrupt ext_ids size mismatch");
+        for (size_t u = 0; u < num_vectors_; ++u) {
+            const int32_t slot = hub_slot_[u];
+            if (slot < -1 || (slot >= 0 && static_cast<size_t>(slot) >= num_hubs_)) {
+                throw std::runtime_error("Corrupt hub_slot entry out of bounds");
+            }
+            if (ext_ids_[u] >= next_ext_id_) {
+                throw std::runtime_error("Corrupt ext_ids entry out of bounds");
+            }
+        }
+        if (!hub_fastscan_.empty() &&
+            hub_fastscan_.size() != num_hubs_ * codec_.num_groups4() * 16) {
+            throw std::runtime_error("Corrupt hub_fastscan size mismatch");
+        }
+        if (!hub_words_.empty() &&
+            hub_words_.size() != num_hubs_ * 32 * codec_.num_words()) {
+            throw std::runtime_error("Corrupt hub_words size mismatch");
+        }
+        for (size_t h = 0; h < num_hubs_; ++h) {
+            const HubMetaBlock& hm = hub_meta_[h];
+            if (hm.valid_deg > 32U) throw std::runtime_error("Corrupt hub valid_deg > 32");
+            for (uint32_t lane = 0; lane < static_cast<uint32_t>(hm.valid_deg); ++lane) {
+                if (static_cast<size_t>(hm.neighbor_ids[lane]) >= num_vectors_) {
+                    throw std::runtime_error("Corrupt hub neighbor ID out of bounds");
+                }
+            }
+        }
+    }
+
+    void load_index_v500(const std::string& path, uint64_t file_size, bool use_mmap) {
+        if (file_size < sizeof(FileHeaderV500)) {
+            throw std::runtime_error("Truncated BSTRv500 header: " + path);
+        }
+
+        auto region = std::make_unique<MmapRegion>();
+        std::vector<uint8_t> owned_bytes;
+        const uint8_t* base_ptr = nullptr;
+        size_t total_sz = 0;
+
+        if (use_mmap) {
+            region->open_read_only(path);
+            base_ptr = region->data();
+            total_sz = region->size();
+        } else {
+            region.reset();
+            total_sz = static_cast<size_t>(file_size);
+            owned_bytes.resize(total_sz);
+            std::ifstream is(path, std::ios::binary);
+            if (!is || !is.read(reinterpret_cast<char*>(owned_bytes.data()), static_cast<std::streamsize>(total_sz))) {
+                throw std::runtime_error("Short read loading BSTRv500 index: " + path);
+            }
+            base_ptr = owned_bytes.data();
+        }
+
+        FileHeaderV500 hdr{};
+        std::memcpy(&hdr, base_ptr, sizeof(hdr));
+        if (std::memcmp(hdr.magic, kMagicV500, sizeof(kMagicV500)) != 0 || hdr.version != kFormatVersionV500) {
+            throw std::runtime_error("Corrupt BSTRv500 magic or version");
+        }
+        if (hdr.metric > static_cast<uint32_t>(Metric::IP)) {
+            throw std::runtime_error("Corrupt BSTRv500 metric");
+        }
+        if (hdr.orig_dim == 0 || hdr.orig_dim > (1U << 20)) {
+            throw std::runtime_error("Corrupt BSTRv500 orig_dim");
+        }
+        const uint32_t expected_int_dim = (hdr.metric == static_cast<uint32_t>(Metric::IP))
+                                              ? (hdr.orig_dim + 1U)
+                                              : hdr.orig_dim;
+        if (hdr.internal_dim != expected_int_dim) {
+            throw std::runtime_error("Corrupt BSTRv500 internal_dim mismatch");
+        }
+        if (hdr.d_pad != static_cast<uint32_t>(compute_d_pad(hdr.internal_dim))) {
+            throw std::runtime_error("Corrupt BSTRv500 d_pad mismatch");
+        }
+        if (hdr.num_vectors == 0 || hdr.num_vectors > static_cast<uint64_t>(0x7FFFFFFFU)) {
+            throw std::runtime_error("Corrupt BSTRv500 num_vectors");
+        }
+        if (hdr.num_hubs > hdr.num_vectors) {
+            throw std::runtime_error("Corrupt BSTRv500 num_hubs > num_vectors");
+        }
+        if (hdr.ep >= hdr.num_vectors) {
+            throw std::runtime_error("Corrupt BSTRv500 medoid out of bounds");
+        }
+        if (hdr.hub_kernel > static_cast<uint32_t>(KernelKind::Auto)) {
+            throw std::runtime_error("Corrupt BSTRv500 kernel kind");
+        }
+        if (hdr.effective_R == 0 || hdr.effective_R > 64U) {
+            throw std::runtime_error("Corrupt BSTRv500 degree");
+        }
+        if (hdr.section_count > 64U) {
+            throw std::runtime_error("Corrupt BSTRv500 section_count");
+        }
+        if (hdr.payload_fnv32 != 0U) {
+            const uint32_t got_fnv = fnv1a_32_update(
+                2166136261U, base_ptr + sizeof(FileHeaderV500), total_sz - sizeof(FileHeaderV500));
+            if (got_fnv != hdr.payload_fnv32) {
+                throw std::runtime_error("Corrupt BSTRv500 payload checksum mismatch");
+            }
+        }
+        const uint64_t table_bytes = sizeof(FileHeaderV500) + static_cast<uint64_t>(hdr.section_count) * sizeof(SectionDescV500);
+        if (table_bytes > total_sz) {
+            throw std::runtime_error("Truncated BSTRv500 section table");
+        }
+
+        const SectionDescV500* descs = reinterpret_cast<const SectionDescV500*>(base_ptr + sizeof(FileHeaderV500));
+        auto find_sec = [&](uint32_t id) -> const SectionDescV500* {
+            for (uint32_t i = 0; i < hdr.section_count; ++i) {
+                if (descs[i].id == id) return &descs[i];
+            }
+            return nullptr;
+        };
+
+        // Validate every section descriptor alignment, overflow, and file bounds up front.
+        for (uint32_t i = 0; i < hdr.section_count; ++i) {
+            const auto& d = descs[i];
+            if ((d.offset & 63ULL) != 0ULL) {
+                throw std::runtime_error("Corrupt BSTRv500 section not 64-byte aligned");
+            }
+            if (d.offset < table_bytes || d.offset > total_sz || d.bytes > total_sz - d.offset) {
+                throw std::runtime_error("Corrupt BSTRv500 section out of bounds");
+            }
+            if (use_mmap && region != nullptr) {
+                if (d.id == kSecRawFp32) {
+                    region->advise_random(static_cast<size_t>(d.offset), static_cast<size_t>(d.bytes));
+                } else {
+                    region->advise_willneed(static_cast<size_t>(d.offset), static_cast<size_t>(d.bytes));
+                }
+            }
+        }
+
+        auto req_sec = [&](uint32_t id, size_t elem_sz) -> const SectionDescV500* {
+            const auto* s = find_sec(id);
+            if (s == nullptr) throw std::runtime_error("Missing required BSTRv500 section");
+            if (s->count > static_cast<uint64_t>(-1) / elem_sz || s->count * elem_sz != s->bytes) {
+                throw std::runtime_error("Corrupt BSTRv500 section element size mismatch");
+            }
+            return s;
+        };
+        auto opt_sec = [&](uint32_t id, size_t elem_sz) -> const SectionDescV500* {
+            const auto* s = find_sec(id);
+            if (s != nullptr && (s->count > static_cast<uint64_t>(-1) / elem_sz || s->count * elem_sz != s->bytes)) {
+                throw std::runtime_error("Corrupt BSTRv500 optional section size mismatch");
+            }
+            return s;
+        };
+
+        const auto* s_cmeta = req_sec(kSecCodecMeta, sizeof(CodecMetaV500));
+        if (s_cmeta->count != 1ULL) throw std::runtime_error("Corrupt BSTRv500 codec meta count");
+        CodecMetaV500 cmeta{};
+        std::memcpy(&cmeta, base_ptr + s_cmeta->offset, sizeof(cmeta));
+
+        const auto* s_ext_ids = req_sec(kSecExtIds, sizeof(uint64_t));
+        const auto* s_ext_map = req_sec(kSecExtToInt, sizeof(uint32_t));
+        const auto* s_centroid = req_sec(kSecCentroid, sizeof(float));
+        const auto* s_p0w = req_sec(kSecPlane0Words, sizeof(uint64_t));
+        const auto* s_p0fs = opt_sec(kSecPlane0FastScan, sizeof(uint8_t));
+        const auto* s_p1ex3 = opt_sec(kSecPlane1Ex3, sizeof(uint8_t));
+        const auto* s_p1nib = req_sec(kSecPlane1U4Nibbles, sizeof(uint8_t));
+        const auto* s_p1res = opt_sec(kSecPlane1U4Residual, sizeof(uint8_t));
+        const auto* s_fadd = req_sec(kSecFAdd, sizeof(float));
+        const auto* s_fres = req_sec(kSecFRescale, sizeof(float));
+        const auto* s_ferr = req_sec(kSecFErrorBase, sizeof(float));
+        const auto* s_frex = req_sec(kSecFRescaleEx, sizeof(float));
+        const auto* s_fn8 = opt_sec(kSecFRescaleN8, sizeof(float));
+        const auto* s_pop = req_sec(kSecPopcntB, sizeof(uint16_t));
+        const auto* s_csroff = req_sec(kSecCsrOffsets, sizeof(uint64_t));
+        const auto* s_csrdeg = req_sec(kSecCsrDegrees, sizeof(uint8_t));
+        const auto* s_csrarn = opt_sec(kSecCsrArena, sizeof(uint8_t));
+        const auto* s_hslot = req_sec(kSecHubSlot, sizeof(int32_t));
+        const auto* s_hmeta = opt_sec(kSecHubMeta, sizeof(HubMetaBlock));
+        const auto* s_hfs = opt_sec(kSecHubFastScan, sizeof(uint8_t));
+        const auto* s_hw = opt_sec(kSecHubWords, sizeof(uint64_t));
+        const auto* s_tomb = opt_sec(kSecTombstones, sizeof(uint64_t));
+        const auto* s_raw = opt_sec(kSecRawFp32, sizeof(float));
+
+        const size_t n = static_cast<size_t>(hdr.num_vectors);
+        const size_t d_int = static_cast<size_t>(hdr.internal_dim);
+        const size_t d_pad = static_cast<size_t>(hdr.d_pad);
+        const size_t n_blk = (n + RaBitQIndex::kBlockSize - 1) / RaBitQIndex::kBlockSize;
+        const size_t n_pad = n_blk * RaBitQIndex::kBlockSize;
+        const size_t bpv_nib = d_pad / 2;
+        const size_t n_words = d_pad / 64;
+        const bool has_n8 = (hdr.flags & kV5FlagNested8) != 0U;
+
+        if (s_ext_ids->count != n || s_ext_map->count < hdr.next_ext_id ||
+            s_centroid->count != d_int || s_p0w->count != n_pad * n_words ||
+            s_p1nib->count != n_pad * bpv_nib || s_fadd->count != n_pad ||
+            s_fres->count != n_pad || s_ferr->count != n_pad ||
+            s_frex->count != n_pad || s_pop->count != n_pad) {
+            throw std::runtime_error("Corrupt BSTRv500 payload dimensions mismatch");
+        }
+        if (has_n8 && (s_p1res == nullptr || s_p1res->count != n_pad * bpv_nib ||
+                       s_fn8 == nullptr || s_fn8->count != n_pad)) {
+            throw std::runtime_error("Corrupt BSTRv500 nested8 section mismatch");
+        }
+        if (hdr.num_hubs > 0 && (s_hmeta == nullptr || s_hmeta->count != hdr.num_hubs)) {
+            throw std::runtime_error("Corrupt BSTRv500 hub_meta section mismatch");
+        }
+        if (s_hslot->count != n) {
+            throw std::runtime_error("Corrupt BSTRv500 hub_slot count mismatch");
+        }
+
+        HubGraphIndex tmp;
+        tmp.loaded_format_version_ = kFormatVersionV500;
+        tmp.metric_ = static_cast<Metric>(hdr.metric);
+        tmp.orig_dim_ = static_cast<size_t>(hdr.orig_dim);
+        tmp.dim_ = tmp.orig_dim_;
+        tmp.internal_dim_ = d_int;
+        tmp.ep_ = hdr.ep;
+        tmp.hub_kernel_ = static_cast<KernelKind>(hdr.hub_kernel);
+        tmp.effective_R_ = hdr.effective_R;
+        tmp.d_prefix_ = static_cast<size_t>(hdr.d_prefix);
+        tmp.hub_uses_turboslice_ = (hdr.flags & kV5FlagTurboSlice) != 0U;
+        tmp.reordered_ = (hdr.flags & kV5FlagReordered) != 0U;
+        tmp.num_vectors_ = n;
+        tmp.num_hubs_ = static_cast<size_t>(hdr.num_hubs);
+        tmp.live_count_ = static_cast<size_t>(hdr.live_count);
+        tmp.next_ext_id_ = hdr.next_ext_id;
+        tmp.build_seconds_ = hdr.build_seconds;
+        tmp.mips_max_norm_ = hdr.mips_max_norm;
+        tmp.cfg_.R = hdr.effective_R;
+        tmp.cfg_.L_build = hdr.L_build;
+        tmp.cfg_.alpha_pass1 = hdr.alpha_pass1;
+        tmp.cfg_.alpha_pass2 = hdr.alpha_pass2;
+        tmp.cfg_.hub_ratio = hdr.hub_ratio;
+        tmp.cfg_.seed = hdr.seed;
+        tmp.cfg_.polish_l = hdr.polish_l;
+        tmp.cfg_.builder = static_cast<BuilderKind>(hdr.builder);
+        tmp.cfg_.build_nested8 = has_n8;
+        tmp.cfg_.metric = tmp.metric_;
+        tmp.cfg_.enable_reordering = tmp.reordered_;
+        tmp.cfg_.eps_data = cmeta.eps_data;
+        tmp.cfg_.eps_query = cmeta.eps_query;
+        tmp.cfg_.quant_seed = cmeta.quant_seed;
+        tmp.cfg_.use_optimal_clipping = (cmeta.use_optimal_clipping != 0U);
+
+        RaBitQParams qp;
+        qp.eps_data = cmeta.eps_data;
+        qp.eps_query = cmeta.eps_query;
+        qp.quant_seed = cmeta.quant_seed;
+        qp.rot_seed = cmeta.rot_seed;
+        qp.use_optimal_clipping = (cmeta.use_optimal_clipping != 0U);
+        qp.build_fastscan_layout = (s_p0fs != nullptr);
+        qp.build_ex3_layout = (s_p1ex3 != nullptr);
+
+        if (use_mmap) {
+            RaBitQIndex::V5Views v;
+            v.dim = d_int;
+            v.num_vectors = n;
+            v.sum_ip4 = cmeta.sum_ip4;
+            v.nonzero_count = static_cast<size_t>(cmeta.nonzero_count);
+            v.has_nested8 = has_n8;
+            v.params = qp;
+            v.centroid = reinterpret_cast<const float*>(base_ptr + s_centroid->offset);
+            v.plane0_words = reinterpret_cast<const uint64_t*>(base_ptr + s_p0w->offset);
+            v.plane0_fastscan = s_p0fs ? (base_ptr + s_p0fs->offset) : nullptr;
+            v.plane0_fastscan_count = s_p0fs ? static_cast<size_t>(s_p0fs->count) : 0;
+            v.plane1_ex3 = s_p1ex3 ? (base_ptr + s_p1ex3->offset) : nullptr;
+            v.plane1_ex3_count = s_p1ex3 ? static_cast<size_t>(s_p1ex3->count) : 0;
+            v.plane1_u4_nibbles = base_ptr + s_p1nib->offset;
+            v.plane1_u4_residual = has_n8 ? (base_ptr + s_p1res->offset) : nullptr;
+            v.f_add = reinterpret_cast<const float*>(base_ptr + s_fadd->offset);
+            v.f_rescale = reinterpret_cast<const float*>(base_ptr + s_fres->offset);
+            v.f_error_base = reinterpret_cast<const float*>(base_ptr + s_ferr->offset);
+            v.f_rescale_ex = reinterpret_cast<const float*>(base_ptr + s_frex->offset);
+            v.f_rescale_n8 = has_n8 ? reinterpret_cast<const float*>(base_ptr + s_fn8->offset) : nullptr;
+            v.popcnt_b = reinterpret_cast<const uint16_t*>(base_ptr + s_pop->offset);
+            tmp.codec_.attach_v5_views(v);
+
+            tmp.ext_ids_.attach_view(reinterpret_cast<const uint64_t*>(base_ptr + s_ext_ids->offset), n);
+            tmp.ext_to_int_.attach_view(reinterpret_cast<const uint32_t*>(base_ptr + s_ext_map->offset),
+                                        static_cast<size_t>(s_ext_map->count));
+            tmp.csr_.attach_views(n,
+                                  reinterpret_cast<const uint64_t*>(base_ptr + s_csroff->offset),
+                                  static_cast<size_t>(s_csroff->count),
+                                  base_ptr + s_csrdeg->offset,
+                                  static_cast<size_t>(s_csrdeg->count),
+                                  s_csrarn ? (base_ptr + s_csrarn->offset) : nullptr,
+                                  s_csrarn ? static_cast<size_t>(s_csrarn->count) : 0,
+                                  static_cast<size_t>(hdr.csr_raw_adj_bytes));
+            tmp.hub_slot_.attach_view(reinterpret_cast<const int32_t*>(base_ptr + s_hslot->offset), n);
+            if (tmp.num_hubs_ > 0 && s_hmeta != nullptr) {
+                tmp.hub_meta_.attach_view(reinterpret_cast<const HubMetaBlock*>(base_ptr + s_hmeta->offset),
+                                          tmp.num_hubs_);
+            }
+            if (s_hfs != nullptr) {
+                tmp.hub_fastscan_.attach_view(base_ptr + s_hfs->offset, static_cast<size_t>(s_hfs->count));
+            }
+            if (s_hw != nullptr) {
+                tmp.hub_words_.attach_view(reinterpret_cast<const uint64_t*>(base_ptr + s_hw->offset),
+                                           static_cast<size_t>(s_hw->count));
+            }
+            if (s_tomb != nullptr && s_tomb->count > 0) {
+                tmp.deleted_bitset_.attach_view(reinterpret_cast<const uint64_t*>(base_ptr + s_tomb->offset),
+                                                static_cast<size_t>(s_tomb->count));
+                tmp.has_deletes_ = true;
+            }
+            if (s_raw != nullptr && s_raw->count == hdr.next_ext_id * tmp.orig_dim_) {
+                tmp.mmapped_raw_fp32_ = reinterpret_cast<const float*>(base_ptr + s_raw->offset);
+            }
+            tmp.mmap_region_ = std::move(region);
+        } else {
+            // Owned heap copy mode (safe even if file is deleted immediately after load).
+            RaBitQIndex::V5Views v;
+            v.dim = d_int; v.num_vectors = n; v.sum_ip4 = cmeta.sum_ip4;
+            v.nonzero_count = static_cast<size_t>(cmeta.nonzero_count);
+            v.has_nested8 = has_n8; v.params = qp;
+            v.centroid = reinterpret_cast<const float*>(base_ptr + s_centroid->offset);
+            v.plane0_words = reinterpret_cast<const uint64_t*>(base_ptr + s_p0w->offset);
+            v.plane0_fastscan = s_p0fs ? (base_ptr + s_p0fs->offset) : nullptr;
+            v.plane0_fastscan_count = s_p0fs ? static_cast<size_t>(s_p0fs->count) : 0;
+            v.plane1_ex3 = s_p1ex3 ? (base_ptr + s_p1ex3->offset) : nullptr;
+            v.plane1_ex3_count = s_p1ex3 ? static_cast<size_t>(s_p1ex3->count) : 0;
+            v.plane1_u4_nibbles = base_ptr + s_p1nib->offset;
+            v.plane1_u4_residual = has_n8 ? (base_ptr + s_p1res->offset) : nullptr;
+            v.f_add = reinterpret_cast<const float*>(base_ptr + s_fadd->offset);
+            v.f_rescale = reinterpret_cast<const float*>(base_ptr + s_fres->offset);
+            v.f_error_base = reinterpret_cast<const float*>(base_ptr + s_ferr->offset);
+            v.f_rescale_ex = reinterpret_cast<const float*>(base_ptr + s_frex->offset);
+            v.f_rescale_n8 = has_n8 ? reinterpret_cast<const float*>(base_ptr + s_fn8->offset) : nullptr;
+            v.popcnt_b = reinterpret_cast<const uint16_t*>(base_ptr + s_pop->offset);
+            tmp.codec_.attach_v5_views(v);
+
+            // Materialize owned copies cleanly via AlignedBuffer::materialize_copy().
+            const_cast<AlignedBuffer<float>&>(tmp.codec_.centroid_buf()).materialize_copy();
+            const_cast<AlignedBuffer<uint64_t>&>(tmp.codec_.plane0_words_buf()).materialize_copy();
+            const_cast<AlignedBuffer<uint8_t>&>(tmp.codec_.plane0_fastscan_buf()).materialize_copy();
+            const_cast<AlignedBuffer<uint8_t>&>(tmp.codec_.plane1_ex3_buf()).materialize_copy();
+            const_cast<AlignedBuffer<uint8_t>&>(tmp.codec_.plane1_u4_nibbles_buf()).materialize_copy();
+            const_cast<AlignedBuffer<uint8_t>&>(tmp.codec_.plane1_u4_residual_buf()).materialize_copy();
+            const_cast<AlignedBuffer<float>&>(tmp.codec_.f_add_buf()).materialize_copy();
+            const_cast<AlignedBuffer<float>&>(tmp.codec_.f_rescale_buf()).materialize_copy();
+            const_cast<AlignedBuffer<float>&>(tmp.codec_.f_error_base_buf()).materialize_copy();
+            const_cast<AlignedBuffer<float>&>(tmp.codec_.f_rescale_ex_buf()).materialize_copy();
+            const_cast<AlignedBuffer<float>&>(tmp.codec_.f_rescale_n8_buf()).materialize_copy();
+            const_cast<AlignedBuffer<uint16_t>&>(tmp.codec_.popcnt_b_buf()).materialize_copy();
+
+            tmp.ext_ids_.allocate(n);
+            std::memcpy(tmp.ext_ids_.data(), base_ptr + s_ext_ids->offset, s_ext_ids->bytes);
+            tmp.ext_to_int_.allocate(static_cast<size_t>(s_ext_map->count));
+            std::memcpy(tmp.ext_to_int_.data(), base_ptr + s_ext_map->offset, s_ext_map->bytes);
+
+            tmp.csr_.attach_views(n,
+                                  reinterpret_cast<const uint64_t*>(base_ptr + s_csroff->offset),
+                                  static_cast<size_t>(s_csroff->count),
+                                  base_ptr + s_csrdeg->offset,
+                                  static_cast<size_t>(s_csrdeg->count),
+                                  s_csrarn ? (base_ptr + s_csrarn->offset) : nullptr,
+                                  s_csrarn ? static_cast<size_t>(s_csrarn->count) : 0,
+                                  static_cast<size_t>(hdr.csr_raw_adj_bytes));
+            const_cast<AlignedBuffer<uint64_t>&>(tmp.csr_.offsets_buf()).materialize_copy();
+            const_cast<AlignedBuffer<uint8_t>&>(tmp.csr_.degrees_buf()).materialize_copy();
+            const_cast<AlignedBuffer<uint8_t>&>(tmp.csr_.arena_buf()).materialize_copy();
+
+            tmp.hub_slot_.allocate(n);
+            std::memcpy(tmp.hub_slot_.data(), base_ptr + s_hslot->offset, s_hslot->bytes);
+            if (tmp.num_hubs_ > 0 && s_hmeta != nullptr) {
+                tmp.hub_meta_.allocate(tmp.num_hubs_);
+                std::memcpy(tmp.hub_meta_.data(), base_ptr + s_hmeta->offset, s_hmeta->bytes);
+            }
+            if (s_hfs != nullptr) {
+                tmp.hub_fastscan_.allocate(static_cast<size_t>(s_hfs->count));
+                std::memcpy(tmp.hub_fastscan_.data(), base_ptr + s_hfs->offset, s_hfs->bytes);
+            }
+            if (s_hw != nullptr) {
+                tmp.hub_words_.allocate(static_cast<size_t>(s_hw->count));
+                std::memcpy(tmp.hub_words_.data(), base_ptr + s_hw->offset, s_hw->bytes);
+            }
+            if (s_tomb != nullptr && s_tomb->count > 0) {
+                tmp.deleted_bitset_.allocate(static_cast<size_t>(s_tomb->count));
+                std::memcpy(tmp.deleted_bitset_.data(), base_ptr + s_tomb->offset, s_tomb->bytes);
+                tmp.has_deletes_ = true;
+            }
+        }
+
+        tmp.validate_hub_and_ids();
+        *this = std::move(tmp);
+    }
+
     // ========================================================================
-    // PiPNN-Style Deterministic Partition-Local Fast Graph Builder (v4.0)
+    // PiPNN-Style Deterministic Partition-Local Fast Graph Builder
     // ========================================================================
-    std::vector<std::vector<uint32_t>> build_pipnn_graph(uint32_t n_threads, size_t d_pad) {
+    std::vector<std::vector<uint32_t>> build_pipnn_graph(
+        uint32_t n_threads, size_t d_pad, std::vector<uint32_t>* out_cluster_order = nullptr) {
         constexpr size_t kCMin = 64;
         constexpr size_t kCMax = 384;
         constexpr size_t kLeafK = 48;
@@ -1565,7 +3333,6 @@ private:
         const uint32_t R = effective_R_;
         const float alpha = cfg_.alpha_pass2;
 
-        // Phase 1: Deterministic Recursive Overlapping Ball Carving.
         struct PartJob {
             uint32_t depth = 0;
             uint32_t pid = 0;
@@ -1600,9 +3367,7 @@ private:
             for (auto& job : current_level) {
                 const size_t n_pts = job.pts.size();
                 if (n_pts <= kCMax) {
-                    if (!job.pts.empty()) {
-                        leaves.push_back(std::move(job.pts));
-                    }
+                    if (!job.pts.empty()) leaves.push_back(std::move(job.pts));
                     continue;
                 }
                 if (job.depth >= kMaxDepth) {
@@ -1615,7 +3380,6 @@ private:
                 const size_t fanout = std::min<size_t>(
                     L, (job.depth == 0U) ? 4U : ((job.depth == 1U) ? 2U : 1U));
 
-                // Deterministic leader selection seeded strictly by (seed, depth, pid).
                 uint64_t rng = static_cast<uint64_t>(cfg_.seed) ^
                                (static_cast<uint64_t>(job.depth + 1U) * 0x9E3779B97F4A7C15ULL) ^
                                (static_cast<uint64_t>(job.pid + 1U) * 0xBF58476D1CE4E5B9ULL);
@@ -1642,15 +3406,13 @@ private:
                     leader_scale[li] = -0.5f * codec_.f_rescale_ex(lid);
                 }
 
-                // Parallel top-fanout leader assignment (each i writes strictly to its own slot).
                 std::vector<uint32_t> assign(n_pts * fanout, 0);
                 auto assign_worker = [&](uint32_t tid) {
                     std::pair<float, uint32_t> best[4];
                     for (size_t i = tid; i < n_pts; i += n_threads) {
                         const uint32_t vid = job.pts[i];
                         for (size_t f = 0; f < fanout; ++f) {
-                            best[f] = {std::numeric_limits<float>::infinity(),
-                                       std::numeric_limits<uint32_t>::max()};
+                            best[f] = {std::numeric_limits<float>::infinity(), kInvalidId};
                         }
                         for (size_t li = 0; li < L; ++li) {
                             const float d = codec_.dist_u4_nibbles_from_centered_i8(
@@ -1669,20 +3431,15 @@ private:
                                 best[pos] = {d, lidx};
                             }
                         }
-                        for (size_t f = 0; f < fanout; ++f) {
-                            assign[i * fanout + f] = best[f].second;
-                        }
+                        for (size_t f = 0; f < fanout; ++f) assign[i * fanout + f] = best[f].second;
                     }
                 };
                 run_parallel(n_threads, (n_pts >= 128), assign_worker);
 
-                // Deterministic bucket gather in original point order.
                 std::vector<std::vector<uint32_t>> buckets(L);
                 for (size_t i = 0; i < n_pts; ++i) {
                     const uint32_t vid = job.pts[i];
-                    for (size_t f = 0; f < fanout; ++f) {
-                        buckets[assign[i * fanout + f]].push_back(vid);
-                    }
+                    for (size_t f = 0; f < fanout; ++f) buckets[assign[i * fanout + f]].push_back(vid);
                 }
 
                 const size_t shrink_limit = (n_pts * 9U) / 10U;
@@ -1704,16 +3461,31 @@ private:
             current_level = std::move(next_level);
         }
 
-        // Phase 2 (v4.1): Bounded-Memory Streaming Leaf All-Pairs + Deterministic Reservoir Merge.
-        // Instead of materializing all leaf edges simultaneously (8.7–10.4 GiB peak on 1M datasets),
-        // process leaves in deterministic batches of 256 into a fixed-capacity per-vertex reservoir
-        // (cap = max(96, 2 * R), 8 B/entry => ~732 MiB contiguous for N=1M). 100% bit-exact 1T == 8T!
+        // Capture deterministic PiPNN leaf cluster ordering for cache-aware vertex reordering (Pillar 2).
+        if (out_cluster_order != nullptr) {
+            out_cluster_order->clear();
+            out_cluster_order->reserve(num_vectors_);
+            std::vector<uint8_t> placed(num_vectors_, 0);
+            for (const auto& lf : leaves) {
+                for (uint32_t vid : lf) {
+                    if (!placed[vid]) {
+                        placed[vid] = 1;
+                        out_cluster_order->push_back(vid);
+                    }
+                }
+            }
+            for (uint32_t vid = 0; vid < static_cast<uint32_t>(num_vectors_); ++vid) {
+                if (!placed[vid]) out_cluster_order->push_back(vid);
+            }
+        }
+
+        // Phase 2: Bounded-Memory Streaming Leaf All-Pairs + Deterministic Reservoir Merge.
         struct LeafEdge {
             uint32_t src = 0;
             uint32_t dst = 0;
             float dist = 0.0f;
         };
-        static_assert(sizeof(Candidate) == 8, "Candidate must be 8 bytes for bounded PiPNN reservoir");
+        static_assert(sizeof(Candidate) == 8, "Candidate must be 8 bytes");
 
         const size_t num_leaves = leaves.size();
         const size_t cand_cap = std::max<size_t>(96U, static_cast<size_t>(R) * 2U);
@@ -1721,15 +3493,12 @@ private:
 
         AlignedBuffer<Candidate> cand_pool(num_vectors_ * cand_cap);
         std::vector<uint32_t> cand_len(num_vectors_, 0U);
-
         std::vector<std::vector<LeafEdge>> batch_edges(std::min<size_t>(kLeafBatchSize, num_leaves));
 
         for (size_t b_start = 0; b_start < num_leaves; b_start += kLeafBatchSize) {
             const size_t b_end = std::min(num_leaves, b_start + kLeafBatchSize);
             const size_t b_len = b_end - b_start;
-            for (size_t bi = 0; bi < b_len; ++bi) {
-                batch_edges[bi].clear();
-            }
+            for (size_t bi = 0; bi < b_len; ++bi) batch_edges[bi].clear();
 
             std::atomic<size_t> next_in_batch{0};
             auto leaf_worker = [&](uint32_t) {
@@ -1801,15 +3570,12 @@ private:
                     out.reserve(total_e);
                     for (size_t i = 0; i < m; ++i) {
                         const uint32_t src = pts[i];
-                        for (const auto& pr : topk_l[i]) {
-                            out.push_back(LeafEdge{src, pr.second, pr.first});
-                        }
+                        for (const auto& pr : topk_l[i]) out.push_back(LeafEdge{src, pr.second, pr.first});
                     }
                 }
             };
             run_parallel(n_threads, (b_len >= 2), leaf_worker);
 
-            // Deterministic merge of this batch strictly in leaf order into bounded reservoirs.
             for (size_t bi = 0; bi < b_len; ++bi) {
                 for (const auto& e : batch_edges[bi]) {
                     if (e.dst == e.src) continue;
@@ -1819,13 +3585,9 @@ private:
                         !candidate_better(e.dist, e.dst, slot[len - 1U])) {
                         continue;
                     }
-                    // Deduplicate existing neighbor ID; update only if strictly closer.
                     size_t dup_idx = static_cast<size_t>(len);
                     for (size_t p = 0; p < len; ++p) {
-                        if (slot[p].id == e.dst) {
-                            dup_idx = p;
-                            break;
-                        }
+                        if (slot[p].id == e.dst) { dup_idx = p; break; }
                     }
                     if (dup_idx < static_cast<size_t>(len)) {
                         if (e.dist < slot[dup_idx].dist) {
@@ -1839,30 +3601,22 @@ private:
                         }
                         continue;
                     }
-                    // Binary-search sorted insertion position.
-                    size_t lo = 0;
-                    size_t hi = static_cast<size_t>(len);
+                    size_t lo = 0, hi = static_cast<size_t>(len);
                     while (lo < hi) {
                         const size_t mid = lo + ((hi - lo) >> 1);
-                        if (candidate_better(e.dist, e.dst, slot[mid])) {
-                            hi = mid;
-                        } else {
-                            lo = mid + 1;
-                        }
+                        if (candidate_better(e.dist, e.dst, slot[mid])) hi = mid;
+                        else lo = mid + 1;
                     }
                     if (len < static_cast<uint32_t>(cand_cap)) {
                         if (lo < static_cast<size_t>(len)) {
-                            std::memmove(&slot[lo + 1], &slot[lo],
-                                         (static_cast<size_t>(len) - lo) * sizeof(Candidate));
+                            std::memmove(&slot[lo + 1], &slot[lo], (static_cast<size_t>(len) - lo) * sizeof(Candidate));
                         }
                         slot[lo].dist = e.dist;
                         slot[lo].id = e.dst;
                         cand_len[e.src] = len + 1U;
                     } else {
                         const size_t last = cand_cap - 1U;
-                        if (lo < last) {
-                            std::memmove(&slot[lo + 1], &slot[lo], (last - lo) * sizeof(Candidate));
-                        }
+                        if (lo < last) std::memmove(&slot[lo + 1], &slot[lo], (last - lo) * sizeof(Candidate));
                         slot[lo].dist = e.dist;
                         slot[lo].id = e.dst;
                     }
@@ -1873,7 +3627,6 @@ private:
         std::vector<std::vector<LeafEdge>>().swap(batch_edges);
         std::vector<std::vector<uint32_t>>().swap(leaves);
 
-        // Parallel RobustPrune per vertex (100% deterministic over sorted deduplicated reservoirs).
         std::vector<std::vector<uint32_t>> adj(num_vectors_);
         auto prune_worker = [&](uint32_t tid) {
             AlignedBuffer<int8_t> prune_g(static_cast<size_t>(R) * d_pad);
@@ -1888,25 +3641,19 @@ private:
                 if (len == 0U) continue;
                 const Candidate* slot = cand_pool.data() + u * cand_cap;
                 uniq.clear();
-                for (uint32_t p = 0; p < len; ++p) {
-                    uniq.emplace_back(slot[p].dist, slot[p].id);
-                }
+                for (uint32_t p = 0; p < len; ++p) uniq.emplace_back(slot[p].dist, slot[p].id);
                 adj[u] = robust_prune_nibbles(
                     uniq, alpha, R, d_pad,
                     prune_g.data(), prune_sum_g.data(), prune_f_add.data(), prune_scale.data());
             }
         };
         run_parallel(n_threads, (num_vectors_ >= 64), prune_worker);
-        // Release bounded reservoir immediately before reverse-edge symmetrization.
         cand_pool.reset();
         std::vector<uint32_t>().swap(cand_len);
 
-        // Deterministic reverse-edge addition & parallel prune.
         std::vector<std::vector<uint32_t>> rev_in(num_vectors_);
         for (size_t u = 0; u < num_vectors_; ++u) {
-            for (uint32_t nb : adj[u]) {
-                rev_in[nb].push_back(static_cast<uint32_t>(u));
-            }
+            for (uint32_t nb : adj[u]) rev_in[nb].push_back(static_cast<uint32_t>(u));
         }
         auto rev_worker = [&](uint32_t tid) {
             AlignedBuffer<int8_t> g_t(d_pad);
@@ -1950,7 +3697,6 @@ private:
         };
         run_parallel(n_threads, (num_vectors_ >= 64), rev_worker);
 
-        // Phase 3: Global Connectivity Guarantee from medoid ep_.
         ensure_connected(adj, R, d_pad);
         return adj;
     }
@@ -1969,14 +3715,9 @@ private:
                 ++tries;
                 const uint32_t cand = static_cast<uint32_t>(splitmix64_next(rng) % num_vectors_);
                 if (cand == u) continue;
-                bool dup = false;
-                for (uint32_t ex : adj[u]) {
-                    if (ex == cand) {
-                        dup = true;
-                        break;
-                    }
+                if (std::find(adj[u].begin(), adj[u].end(), cand) == adj[u].end()) {
+                    adj[u].push_back(cand);
                 }
-                if (!dup) adj[u].push_back(cand);
             }
         }
         run_vamana_pass(adj, cfg_.L_build, cfg_.alpha_pass1, n_threads, d_pad);
@@ -1997,7 +3738,6 @@ private:
         for (size_t b_start = 0; b_start < num_vectors_; b_start += batch_size) {
             const size_t b_end = std::min(num_vectors_, b_start + batch_size);
             const size_t b_len = b_end - b_start;
-
             std::vector<std::vector<uint32_t>> new_lists(b_len);
             std::vector<std::vector<std::pair<uint32_t, uint32_t>>> thread_rev(n_threads);
 
@@ -2008,7 +3748,6 @@ private:
                 std::vector<BeamEntry> gbeam;
                 gbeam.reserve(L_build + 1);
                 cands.reserve(L_build + R + 8);
-
                 AlignedBuffer<int8_t> g_u(d_pad);
                 AlignedBuffer<int8_t> prune_g(static_cast<size_t>(R) * d_pad);
                 std::vector<int32_t> prune_sum_g(R, 0);
@@ -2018,13 +3757,9 @@ private:
                 for (size_t off = tid; off < b_len; off += n_threads) {
                     const uint32_t u = static_cast<uint32_t>(b_start + off);
                     ++tag;
-                    if (tag == 0) {
-                        std::fill(vis_tag.begin(), vis_tag.end(), 0);
-                        tag = 1;
-                    }
+                    if (tag == 0) { std::fill(vis_tag.begin(), vis_tag.end(), 0); tag = 1; }
                     gbeam.clear();
                     cands.clear();
-
                     const int32_t sum_g_u = unpack_u4_nibbles_to_centered_i8(
                         codec_.vec_nibbles(u), d_pad, g_u.data());
                     const float f_add_u = codec_.f_add(u);
@@ -2036,67 +3771,46 @@ private:
                         const float d = codec_.dist_u4_nibbles_from_centered_i8(
                             v, g_u.data(), sum_g_u, f_add_u, scale_u);
                         cands.emplace_back(d, v);
-
                         BeamEntry be;
                         be.set(d, v);
-
                         if (gbeam.size() < L_build) {
                             gbeam.push_back(be);
                             size_t pos = gbeam.size() - 1;
                             while (pos > 0 && beam_better(d, v, gbeam[pos - 1])) {
-                                gbeam[pos] = gbeam[pos - 1];
-                                --pos;
+                                gbeam[pos] = gbeam[pos - 1]; --pos;
                             }
                             gbeam[pos] = be;
                         } else if (beam_better(d, v, gbeam.back())) {
                             size_t pos = gbeam.size() - 1;
                             while (pos > 0 && beam_better(d, v, gbeam[pos - 1])) {
-                                gbeam[pos] = gbeam[pos - 1];
-                                --pos;
+                                gbeam[pos] = gbeam[pos - 1]; --pos;
                             }
                             gbeam[pos] = be;
                         }
                     };
-
                     add_cand(ep_);
                     for (uint32_t ex : adj[u]) add_cand(ex);
-
                     while (true) {
                         size_t pick = gbeam.size();
                         for (size_t i = 0; i < gbeam.size(); ++i) {
-                            if (!gbeam[i].is_expanded()) {
-                                pick = i;
-                                break;
-                            }
+                            if (!gbeam[i].is_expanded()) { pick = i; break; }
                         }
                         if (pick == gbeam.size()) break;
                         gbeam[pick].mark_expanded();
                         const uint32_t cur = gbeam[pick].id();
-                        for (uint32_t nb : adj[cur]) {
-                            add_cand(nb);
-                        }
+                        for (uint32_t nb : adj[cur]) add_cand(nb);
                     }
-
                     new_lists[off] = robust_prune_nibbles(
                         cands, alpha, R, d_pad,
-                        prune_g.data(), prune_sum_g.data(),
-                        prune_f_add.data(), prune_scale.data());
-                    for (uint32_t nb : new_lists[off]) {
-                        thread_rev[tid].emplace_back(nb, u);
-                    }
+                        prune_g.data(), prune_sum_g.data(), prune_f_add.data(), prune_scale.data());
+                    for (uint32_t nb : new_lists[off]) thread_rev[tid].emplace_back(nb, u);
                 }
             };
-
             run_parallel(n_threads, (b_len >= 16), worker);
-
-            for (size_t off = 0; off < b_len; ++off) {
-                adj[b_start + off] = std::move(new_lists[off]);
-            }
+            for (size_t off = 0; off < b_len; ++off) adj[b_start + off] = std::move(new_lists[off]);
 
             std::vector<std::pair<uint32_t, uint32_t>> all_rev;
-            for (const auto& tr : thread_rev) {
-                all_rev.insert(all_rev.end(), tr.begin(), tr.end());
-            }
+            for (const auto& tr : thread_rev) all_rev.insert(all_rev.end(), tr.begin(), tr.end());
             std::sort(all_rev.begin(), all_rev.end());
             all_rev.erase(std::unique(all_rev.begin(), all_rev.end()), all_rev.end());
 
@@ -2107,12 +3821,10 @@ private:
             std::vector<int32_t> prune_sum_g(R, 0);
             std::vector<float> prune_f_add(R, 0.0f);
             std::vector<float> prune_scale(R, 0.0f);
-
             while (idx < all_rev.size()) {
                 const uint32_t target = all_rev[idx].first;
                 size_t end = idx;
                 while (end < all_rev.size() && all_rev[end].first == target) ++end;
-
                 bool modified = false;
                 for (size_t p = idx; p < end; ++p) {
                     const uint32_t src = all_rev[p].second;
@@ -2127,7 +3839,6 @@ private:
                         codec_.vec_nibbles(target), d_pad, g_target.data());
                     const float f_add_t = codec_.f_add(target);
                     const float scale_t = -0.5f * codec_.f_rescale_ex(target);
-
                     rev_cands.clear();
                     rev_cands.reserve(adj[target].size());
                     for (uint32_t nb : adj[target]) {
@@ -2137,8 +3848,7 @@ private:
                     }
                     adj[target] = robust_prune_nibbles(
                         rev_cands, alpha, R, d_pad,
-                        prune_g.data(), prune_sum_g.data(),
-                        prune_f_add.data(), prune_scale.data());
+                        prune_g.data(), prune_sum_g.data(), prune_f_add.data(), prune_scale.data());
                 }
                 idx = end;
             }
@@ -2146,32 +3856,21 @@ private:
     }
 
     void ensure_connected(std::vector<std::vector<uint32_t>>& adj, uint32_t R, size_t d_pad) const {
+        (void)d_pad;
+        if (num_vectors_ == 0) return;
         std::vector<uint8_t> seen(num_vectors_, 0);
         std::vector<uint32_t> q;
         q.reserve(num_vectors_);
         seen[ep_] = 1;
         q.push_back(ep_);
-
         size_t head = 0;
         while (head < q.size()) {
             const uint32_t u = q[head++];
             for (uint32_t nb : adj[u]) {
-                if (!seen[nb]) {
-                    seen[nb] = 1;
-                    q.push_back(nb);
-                }
+                if (!seen[nb]) { seen[nb] = 1; q.push_back(nb); }
             }
         }
         if (q.size() == num_vectors_) return;
-
-        AlignedBuffer<int8_t> g_ep(d_pad);
-        const int32_t sg_ep = unpack_u4_nibbles_to_centered_i8(
-            codec_.vec_nibbles(ep_), d_pad, g_ep.data());
-        const float fa_ep = codec_.f_add(ep_);
-        const float sc_ep = -0.5f * codec_.f_rescale_ex(ep_);
-        (void)sg_ep; (void)fa_ep; (void)sc_ep;
-
-        // Deterministically attach any unreachable vertex back into the main component.
         for (size_t u = 0; u < num_vectors_; ++u) {
             if (seen[u]) continue;
             const uint32_t anchor = q[u % q.size()];
@@ -2190,10 +3889,7 @@ private:
             while (head < q.size()) {
                 const uint32_t cur = q[head++];
                 for (uint32_t nb : adj[cur]) {
-                    if (!seen[nb]) {
-                        seen[nb] = 1;
-                        q.push_back(nb);
-                    }
+                    if (!seen[nb]) { seen[nb] = 1; q.push_back(nb); }
                 }
             }
         }
@@ -2201,15 +3897,10 @@ private:
 
     template <typename Fn>
     static void run_parallel(uint32_t n_threads, bool enable, Fn&& fn) {
-        if (n_threads <= 1 || !enable) {
-            fn(0U);
-            return;
-        }
+        if (n_threads <= 1 || !enable) { fn(0U); return; }
         std::vector<std::thread> pool;
         pool.reserve(n_threads);
-        for (uint32_t tid = 0; tid < n_threads; ++tid) {
-            pool.emplace_back(fn, tid);
-        }
+        for (uint32_t tid = 0; tid < n_threads; ++tid) pool.emplace_back(fn, tid);
         for (auto& th : pool) th.join();
     }
 
@@ -2226,23 +3917,12 @@ private:
         for (const auto& cand : cands) {
             const float d_u_p = cand.first;
             const uint32_t p = cand.second;
-            bool dup = false;
-            for (uint32_t ex : result) {
-                if (ex == p) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (dup) continue;
-
+            if (std::find(result.begin(), result.end(), p) != result.end()) continue;
             bool occluded = false;
             for (size_t r = 0; r < result.size(); ++r) {
                 const float d_ex_p = codec_.dist_u4_nibbles_from_centered_i8(
                     p, prune_g + r * d_pad, prune_sum_g[r], prune_f_add[r], prune_scale[r]);
-                if (alpha * d_ex_p <= d_u_p) {
-                    occluded = true;
-                    break;
-                }
+                if (alpha * d_ex_p <= d_u_p) { occluded = true; break; }
             }
             if (!occluded) {
                 const size_t slot = result.size();
@@ -2258,23 +3938,39 @@ private:
     }
 
     HubGraphConfig cfg_{};
+    Metric metric_ = Metric::L2;
     size_t num_vectors_ = 0;
+    size_t orig_dim_ = 0;
+    size_t internal_dim_ = 0;
     size_t dim_ = 0;
     uint32_t ep_ = 0;
     uint32_t effective_R_ = 32U;
     size_t d_prefix_ = 0;
     size_t num_hubs_ = 0;
-    uint32_t loaded_format_version_ = kFormatVersionV400;
+    size_t live_count_ = 0;
+    uint64_t next_ext_id_ = 0;
+    float mips_max_norm_ = 0.0f;
+    uint32_t loaded_format_version_ = kFormatVersionV500;
     bool hub_uses_turboslice_ = false;
+    bool reordered_ = false;
+    bool has_deletes_ = false;
+    bool has_dynamic_ = false;
     KernelKind hub_kernel_ = KernelKind::Split256;
     double build_seconds_ = 0.0;
+    const float* mmapped_raw_fp32_ = nullptr;
 
+    std::unique_ptr<MmapRegion> mmap_region_;
     RaBitQIndex codec_{};
     CompressedCSR csr_{};
+    AlignedBuffer<uint64_t> ext_ids_;
+    AlignedBuffer<uint32_t> ext_to_int_;
     AlignedBuffer<int32_t> hub_slot_;
     AlignedBuffer<HubMetaBlock> hub_meta_;
     AlignedBuffer<uint8_t> hub_fastscan_;
     AlignedBuffer<uint64_t> hub_words_;
+    AlignedBuffer<uint64_t> deleted_bitset_;
+    std::vector<DeltaNode> delta_nodes_;
+    std::vector<std::vector<uint32_t>> extra_adj_;
 };
 
 }  // namespace bitstrata
