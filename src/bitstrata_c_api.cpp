@@ -22,6 +22,7 @@ struct bs_index {
     bitstrata::HubGraphIndex graph;
     std::vector<float> raw_fp32;  // Indexed by ext_id (size == next_ext_id * dim when present)
     bool fitted = false;
+    bitstrata::FastScanMode fastscan = bitstrata::FastScanMode::Auto;
 };
 
 namespace {
@@ -167,6 +168,7 @@ bitstrata::GraphSearchConfig make_search_config(const bs_index_t* idx, int k, in
     sc.prefilter = idx->prefilter;
     sc.slice_z = idx->slice_z;
     sc.threads = resolve_threads(threads);
+    sc.fastscan_mode = idx->fastscan;
     return sc;
 }
 
@@ -270,6 +272,7 @@ int bs_fit(bs_index_t* idx, const float* xb, uint64_t n, int threads) {
         hc.build_threads = resolve_threads(threads);
         hc.metric = idx->metric;
         hc.enable_reordering = true;
+        hc.fastscan_mode = idx->fastscan;
 
         // Build into temporary state so a failing re-fit leaves previous state intact.
         bitstrata::HubGraphIndex tmp_graph;
@@ -286,6 +289,95 @@ int bs_fit(bs_index_t* idx, const float* xb, uint64_t n, int threads) {
         return -1;
     } catch (...) {
         set_error("unexpected exception in bs_fit");
+        return -1;
+    }
+}
+
+int bs_set_fastscan(bs_index_t* idx, int enabled) {
+    if (idx == nullptr) {
+        set_error("index is null");
+        return -1;
+    }
+    if (enabled < 0) {
+        idx->fastscan = bitstrata::FastScanMode::Auto;
+    } else if (enabled == 0) {
+        idx->fastscan = bitstrata::FastScanMode::Off;
+    } else {
+        idx->fastscan = bitstrata::FastScanMode::On;
+    }
+    g_last_error.clear();
+    return 0;
+}
+
+int bs_set_doc_offsets(bs_index_t* idx, const uint64_t* doc_offsets, uint64_t num_docs) {
+    try {
+        if (idx == nullptr || !idx->fitted) {
+            set_error("index is null or not fitted/loaded");
+            return -1;
+        }
+        if (num_docs > 0 && doc_offsets == nullptr) {
+            set_error("doc_offsets is null while num_docs > 0");
+            return -1;
+        }
+        idx->graph.set_doc_offsets(doc_offsets, static_cast<size_t>(num_docs));
+        g_last_error.clear();
+        return 0;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    } catch (...) {
+        set_error("unexpected exception in bs_set_doc_offsets");
+        return -1;
+    }
+}
+
+int bs_search_multivector(const bs_index_t* idx, const float* q_tokens,
+                          uint64_t n_q_tokens, int k_docs,
+                          int cand_per_token, int ef, int threads,
+                          uint32_t* out_doc_ids, float* out_scores) {
+    try {
+        if (idx == nullptr || !idx->fitted) {
+            set_error("index is null or not fitted/loaded");
+            return -1;
+        }
+        if (!idx->graph.has_doc_offsets()) {
+            set_error("doc_offsets not set; call bs_set_doc_offsets first");
+            return -1;
+        }
+        if (n_q_tokens == 0) {
+            set_error("n_q_tokens must be > 0");
+            return -1;
+        }
+        if (k_docs <= 0 || cand_per_token <= 0 || ef <= 0 || threads < 0) {
+            set_error("invalid k_docs/cand_per_token/ef/threads in bs_search_multivector");
+            return -1;
+        }
+        if (q_tokens == nullptr || out_doc_ids == nullptr || out_scores == nullptr) {
+            set_error("null pointer passed to bs_search_multivector");
+            return -1;
+        }
+        const size_t nq_sz = static_cast<size_t>(n_q_tokens);
+        const size_t dim_sz = static_cast<size_t>(idx->dim);
+        if (nq_sz > std::numeric_limits<size_t>::max() / dim_sz) {
+            set_error("q_tokens buffer size overflows size_t");
+            return -1;
+        }
+        if (!check_all_finite(q_tokens, nq_sz * dim_sz)) {
+            set_error("bs_search_multivector rejected NaN/Inf query token value");
+            return -1;
+        }
+        const float* raw_ptr = idx->raw_fp32.empty() ? nullptr : idx->raw_fp32.data();
+        idx->graph.search_multivector(
+            q_tokens, nq_sz, static_cast<uint32_t>(k_docs),
+            static_cast<uint32_t>(cand_per_token), static_cast<uint32_t>(ef),
+            resolve_threads(threads), out_doc_ids, out_scores, raw_ptr);
+        g_last_error.clear();
+        return 0;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return -1;
+    } catch (...) {
+        set_error("unexpected exception in bs_search_multivector");
         return -1;
     }
 }
@@ -413,6 +505,7 @@ int bs_add(bs_index_t* idx, const float* x_new, uint64_t count,
             }
             idx->raw_fp32.reserve((cur_next + c_sz) * dim_sz);
         }
+        // MANDATORY GUARD 1: compute raw_ptr AFTER reserve() to avoid heap-use-after-free on reallocation.
         const float* raw_ptr = keep_raw ? idx->raw_fp32.data() : nullptr;
 
         const uint64_t start_id = idx->graph.add(x_new, c_sz, raw_ptr);
@@ -502,8 +595,9 @@ int bs_live_count(const bs_index_t* idx, uint64_t* out_count) {
 
 int bs_drop_raw(bs_index_t* idx) {
     try {
+        // MANDATORY GUARD 2: reject null or unfitted index.
         if (idx == nullptr || !idx->fitted) {
-            set_error("index is not fitted");
+            set_error("index is null or not fitted/loaded");
             return -1;
         }
         std::vector<float>().swap(idx->raw_fp32);

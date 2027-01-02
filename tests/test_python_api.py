@@ -1,4 +1,4 @@
-"""End-to-end & adversarial Python ctypes + NumPy suite for BitStrata v5.0 (v2.0.0)."""
+"""End-to-end & adversarial Python ctypes + NumPy suite for BitStrata v6.0 (v3.0.0)."""
 
 from __future__ import annotations
 
@@ -136,6 +136,10 @@ def run_hostile_boundary_tests(xb: np.ndarray, xq: np.ndarray, d: int) -> None:
         xq_nan[2, 1] = np.float32("nan")
         expect_raises((ValueError, RuntimeError), lambda: idx.search(xq_nan, k=5), "search NaN")
 
+        # Mandatory Guard 3: nq == 0 and invalid rerank_mode must raise ValueError.
+        expect_raises(ValueError, lambda: idx.search(xq[:0], k=5), "search nq=0")
+        expect_raises(ValueError, lambda: idx.search(xq[:4], k=5, rerank_mode="bogus"), "search invalid rerank_mode")
+
         # Double drop_raw must remain idempotent and safe.
         idx.drop_raw()
         idx.drop_raw()
@@ -144,7 +148,7 @@ def run_hostile_boundary_tests(xb: np.ndarray, xq: np.ndarray, d: int) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             bad_path = os.path.join(tmp, "corrupt.bstr")
             with open(bad_path, "wb") as fh:
-                fh.write(b"BSTRv500\x00\x00\x00\x00\xff\xff\xff\x7f")
+                fh.write(b"BSTRv600\x00\x00\x00\x00\xff\xff\xff\x7f")
             expect_raises(RuntimeError, lambda: idx.load(bad_path, mmap=False), "load corrupt heap")
             expect_raises(RuntimeError, lambda: idx.load(bad_path, mmap=True), "load corrupt mmap")
             ids_after, _ = idx.search(xq[:4], k=4, ef=32, threads=1)
@@ -156,9 +160,16 @@ def _get_live(idx: bitstrata.Index) -> int:
 
 
 def main() -> None:
-    assert bitstrata.__version__ == "2.0.0", f"Expected 2.0.0, got {bitstrata.__version__}"
+    assert bitstrata.__version__ == "3.0.0", f"Expected 3.0.0, got {bitstrata.__version__}"
     simd = bitstrata.active_simd()
-    assert simd in {"avx512_vnni", "avx512_vpopcnt", "avx2_fma", "scalar"}, f"unexpected simd: {simd}"
+    assert simd in {
+        "avx512_vnni",
+        "avx512_vpopcnt",
+        "avx2_fma",
+        "neon_dotprod",
+        "neon",
+        "scalar",
+    }, f"unexpected simd: {simd}"
     print(f"[PY] active_simd = {simd}  version = {bitstrata.__version__}")
 
     rng = np.random.default_rng(4242)
@@ -170,8 +181,8 @@ def main() -> None:
     xq = (centers[q_assign] + rng.normal(0.0, 0.60, size=(nq, d))).astype(np.float32)
     gt = compute_exact_gt(xb, xq, k, metric="l2")
 
-    # 1. Core L2 + Nested8 + BSTRv500 save/load (heap & mmap=True)
-    with bitstrata.Index(dim=d, degree=0, builder="pipnn", prefilter="auto", bq=4, slice_z=2.2) as idx:
+    # 1. Core L2 + FastScan-32 + Nested8 + BSTRv600 save/load (heap & mmap=True)
+    with bitstrata.Index(dim=d, degree=0, builder="pipnn", prefilter="auto", bq=4, slice_z=2.2, fastscan=True) as idx:
         idx.fit(xb, threads=4)
         assert idx.live_count == n
 
@@ -179,7 +190,11 @@ def main() -> None:
         ids4, dists4 = idx.search(xq, k=k, ef=128, rerank_k=32, rerank_mode="auto", fixed_ef=True, threads=4)
         assert np.array_equal(ids1, ids4) and np.array_equal(dists1, dists4)
         r_fp32 = recall_at_k(ids1, gt)
-        assert r_fp32 >= 0.90
+        assert r_fp32 >= 0.90, f"l2 R@10 too low: {r_fp32:.4f}"
+
+        # FastScan-32 toggle check (on vs off)
+        ids_nofs, _ = idx.search(xq, k=k, ef=128, rerank_k=32, rerank_mode="auto", fixed_ef=True, threads=4, fastscan=False)
+        assert recall_at_k(ids_nofs, gt) >= 0.90
 
         # Filtered search (10% bool mask + packed uint64 mask)
         mask_bool = np.zeros(n, dtype=np.bool_)
@@ -193,7 +208,7 @@ def main() -> None:
         idx.drop_raw()
         ids_n8, dists_n8 = idx.search(xq, k=k, ef=128, rerank_k=32, rerank_mode="auto", fixed_ef=True, threads=4)
         with tempfile.TemporaryDirectory() as tmp:
-            index_path = os.path.join(tmp, "test_v5.bstr")
+            index_path = os.path.join(tmp, "test_v6.bstr")
             idx.save(index_path)
 
             with bitstrata.Index(dim=d) as loaded_mmap:
@@ -203,9 +218,9 @@ def main() -> None:
                 )
                 assert np.array_equal(ids_n8, ids_m) and np.array_equal(dists_n8, dists_m)
 
-    # 2. Cosine & IP/MIPS native metrics
+    # 2. Cosine & IP/MIPS native metrics (calibrated ef=384, rerank_k=64)
     for metric in ("cosine", "ip"):
-        with bitstrata.Index(dim=d, builder="pipnn", metric=metric) as m_idx:
+        with bitstrata.Index(dim=d, builder="pipnn", metric=metric, fastscan=True) as m_idx:
             m_idx.fit(xb, threads=4)
             ids_m, dists_m = m_idx.search(xq, k=k, ef=384, rerank_k=64, fixed_ef=True, threads=4)
             gt_m = compute_exact_gt(xb, xq, k, metric=metric)
@@ -213,7 +228,23 @@ def main() -> None:
             assert rm >= 0.94, f"{metric} recall too low: {rm:.4f}"
             assert np.all(np.isfinite(dists_m))
 
-    # 3. Dynamic add / remove / compact
+    # 3. Multi-Vector ColBERT / MaxSim retrieval
+    num_docs = 64
+    toks_per_doc = 8
+    docs = [
+        (rng.normal(0.0, 1.0, size=(toks_per_doc, d)).astype(np.float32))
+        for _ in range(num_docs)
+    ]
+    for i in range(num_docs):
+        docs[i] /= np.maximum(np.linalg.norm(docs[i], axis=1, keepdims=True), 1e-6)
+    q_toks = docs[7][:4].copy()
+    with bitstrata.Index(dim=d, builder="pipnn", metric="ip", fastscan=True) as mv_idx:
+        mv_idx.fit_multivector(docs, threads=4)
+        doc_ids, doc_scores = mv_idx.search_multivector(q_toks, k=5, cand_per_token=32, ef=64, threads=4)
+        assert doc_ids[0] == 7, f"Expected top MaxSim doc 7, got {doc_ids[0]}"
+        assert np.all(doc_scores[:-1] >= doc_scores[1:])
+
+    # 4. Dynamic add / remove / compact
     with bitstrata.Index(dim=d, builder="pipnn", metric="l2") as d_idx:
         d_idx.fit(xb[:1024], threads=4)
         s = d_idx.add(xb[1024:1280])
@@ -227,7 +258,7 @@ def main() -> None:
         assert d_idx.live_count == 1080
 
     run_hostile_boundary_tests(xb, xq, d)
-    print(f"[PY] PASS: v{bitstrata.__version__} l2 R@10={r_fp32:.4f} filt10%={r_filt:.4f} mmap=PASS metrics=PASS dynamic=PASS hostile=PASS")
+    print(f"[PY] PASS: v{bitstrata.__version__} l2 R@10={r_fp32:.4f} filt10%={r_filt:.4f} mmap=PASS maxsim=PASS metrics=PASS dynamic=PASS hostile=PASS")
 
 
 if __name__ == "__main__":

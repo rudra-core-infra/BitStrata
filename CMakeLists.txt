@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
-project(BitStrata VERSION 5.0.0 LANGUAGES CXX)
+project(BitStrata VERSION 6.1.0 LANGUAGES CXX)
+include(CheckCXXCompilerFlag)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -26,10 +27,19 @@ else()
     set(BITSTRATA_ARCH_FLAGS -march=native)
 endif()
 
+check_cxx_compiler_flag("-flto=auto" BITSTRATA_HAS_LTO_AUTO)
+set(BITSTRATA_LTO_FLAG "")
+if(BITSTRATA_HAS_LTO_AUTO AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug" AND NOT BITSTRATA_RUNTIME_DISPATCH)
+    set(BITSTRATA_LTO_FLAG -flto=auto)
+endif()
+
 add_library(bitstrata_shared SHARED src/bitstrata_c_api.cpp)
 set_target_properties(bitstrata_shared PROPERTIES OUTPUT_NAME bitstrata)
 target_link_libraries(bitstrata_shared PRIVATE bitstrata)
-target_compile_options(bitstrata_shared PRIVATE -O3 -fPIC ${BITSTRATA_WARN_FLAGS} ${BITSTRATA_ARCH_FLAGS})
+target_compile_options(bitstrata_shared PRIVATE -O3 -fPIC ${BITSTRATA_WARN_FLAGS} ${BITSTRATA_ARCH_FLAGS} ${BITSTRATA_LTO_FLAG})
+if(BITSTRATA_LTO_FLAG)
+    target_link_options(bitstrata_shared PRIVATE ${BITSTRATA_LTO_FLAG})
+endif()
 
 add_executable(test_bitstrata tests/test_bitstrata.cpp src/bitstrata_c_api.cpp)
 target_link_libraries(test_bitstrata PRIVATE bitstrata)
@@ -37,7 +47,10 @@ target_compile_options(test_bitstrata PRIVATE -O3 ${BITSTRATA_WARN_FLAGS} ${BITS
 
 add_executable(bench_bitstrata src/bench_bitstrata.cpp)
 target_link_libraries(bench_bitstrata PRIVATE bitstrata)
-target_compile_options(bench_bitstrata PRIVATE -O3 ${BITSTRATA_WARN_FLAGS} ${BITSTRATA_ARCH_FLAGS})
+target_compile_options(bench_bitstrata PRIVATE -O3 ${BITSTRATA_WARN_FLAGS} ${BITSTRATA_ARCH_FLAGS} ${BITSTRATA_LTO_FLAG})
+if(BITSTRATA_LTO_FLAG)
+    target_link_options(bench_bitstrata PRIVATE ${BITSTRATA_LTO_FLAG})
+endif()
 
 enable_testing()
 add_test(NAME bitstrata_suite COMMAND test_bitstrata)

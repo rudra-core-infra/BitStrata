@@ -1,6 +1,7 @@
-# BitStrata v5.0 (Public Release v2.0.0)
+# BitStrata v6.1 (Public Release v3.0.0)
 CXX       ?= g++
 CXXFLAGS  := -std=c++20 -O3 -DNDEBUG -Wall -Wextra -Wpedantic -Wshadow -Werror -Iinclude -pthread
+LTO_FLAGS := $(shell $(CXX) -flto=auto -x c++ -c /dev/null -o /dev/null 2>/dev/null && echo -flto=auto || true)
 BUILD_DIR := build
 
 ifeq ($(PORTABLE),1)
@@ -27,8 +28,9 @@ shared: $(BUILD_DIR)/libbitstrata.so
 
 $(BUILD_DIR)/libbitstrata.so: src/bitstrata_c_api.cpp $(HEADERS)
 	@mkdir -p $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -march=native -fPIC -shared src/bitstrata_c_api.cpp -o $@
+	$(CXX) $(CXXFLAGS) $(LTO_FLAGS) -march=native -fPIC -shared src/bitstrata_c_api.cpp -o $@
 
+# GCC 12 lto1 drops #pragma GCC diagnostic ignored inside target("avx512*") intrinsics headers.
 shared-portable: src/bitstrata_c_api.cpp $(HEADERS)
 	@mkdir -p $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -fPIC -shared -DBITSTRATA_RUNTIME_DISPATCH src/bitstrata_c_api.cpp -o $(BUILD_DIR)/libbitstrata.so
@@ -53,7 +55,7 @@ $(BUILD_DIR)/test_bitstrata: tests/test_bitstrata.cpp src/bitstrata_c_api.cpp $(
 
 $(BUILD_DIR)/bench_bitstrata: src/bench_bitstrata.cpp $(HEADERS)
 	@mkdir -p $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) $(ARCH_FLAGS) src/bench_bitstrata.cpp -o $@
+	$(CXX) $(CXXFLAGS) $(LTO_FLAGS) $(ARCH_FLAGS) src/bench_bitstrata.cpp -o $@
 
 test: $(BUILD_DIR)/test_bitstrata
 	./$(BUILD_DIR)/test_bitstrata

@@ -2,32 +2,32 @@
 
 All notable changes to **BitStrata** (`rudra-core-infra/BitStrata`) are documented here.
 
-## [5.0 / Public v2.0.0] — "2027 Monster Upgrade"
+## [6.1 / Public v3.0.0] — "TRUE APEX"
 
 ### Added
-- **Native Multi-Metric Support (`Metric::{L2, Cosine, IP}`)**:
-  - `Cosine`: L2-normalizes DB and query vectors (`norm < 1e-12f` → zero vector, never NaN) and returns `1.0f - dot(u, v)` clamped to `[0.0f, 2.0f]`.
-  - `IP` (MIPS): norm-preserving 1D augmentation (`M = max_i ||v_i||_2 * 1.05f` with 5% headroom for dynamic inserts), appending `sqrt(max(0, M^2 - ||v_i||^2))` for DB and `0.0f` for query, returning `-dot(q, v)`.
-  - Exposed via CLI `--metric l2|cosine|ip`, C-ABI `bs_create_ex(...)`, and Python `Index(..., metric="l2"|"cosine"|"ip")`.
-- **Cache-Aware Vertex Reordering**:
-  - Permutes internal IDs by `PiPNN` leaf cluster order (or deterministic BFS from medoid for `Vamana`), rebuilding/permuting RaBitQ, Nested8, TurboSlice, hubs, and CSR while storing `ext_ids_` & `ext_to_int_`. External ID translation executes strictly at final Top-K write.
-- **Filtered ANNS (`search_filtered`)**:
-  - Exact `popcountll` selectivity routing: empty (`0%`) returns exact `(UINT32_MAX, +inf)` sentinels; ultra-low selectivity (`s < 0.015` or `allowed_count <= max(512, 4 * ef)`) executes direct `ctzll` scan; mid/high selectivity uses predicate-aware entry point seeding and bounded 2-hop predicate tunneling.
-  - Exposed via C-ABI `bs_search_filtered(...)` and Python `Index.search(..., filter_mask=...)` (1D `bool` or packed `uint64` array).
-- **Dynamic Online Updates (`add`, `remove`, `compact`)**:
-  - Supports online inserts (`add`), OOB-checked tombstone deletes (`remove`) with MERIT-style local neighborhood repair overlay, and `compact()` restoring the clean contiguous static fast path (`!has_dynamic() && !has_deletes()`).
-  - Exposed via C-ABI `bs_add`, `bs_remove`, `bs_compact`, `bs_live_count` and Python `add()`, `remove()`, `compact()`, `live_count`.
-- **Zero-Copy `mmap` & `BSTRv500` Persistence**:
-  - 64-byte-aligned sectioned `BSTRv500` binary format (`FileHeaderV500` 128 B, `SectionDescV500` 32 B, `CodecMetaV500` 64 B) with FNV-1a `payload_fnv32` integrity verification.
-  - POSIX `mmap(PROT_READ, MAP_PRIVATE)` + `madvise(MADV_WILLNEED)` / `MADV_RANDOM` (raw FP32) + RAII `munmap` + aligned heap fallback on non-Unix.
-  - Seamless backward-compatible loading of `BSTRv310` and `BSTRv400` indexes.
-  - Exposed via C-ABI `bs_load_mmap(...)` and Python `Index.load(path, xb=None, mmap=False)`.
-- **Zero Unfiltered L2 Hot-Loop Regression**:
-  - Compile-time template specialization `search_impl<bool HasFilter, bool HasDeletes>` keeps the `<false, false>` static L2 traversal loop branch-free and allocation-free.
-- **Verification & CI**:
-  - Added C++ verification suites `[TEST 25]..[TEST 32]` (32/32 total).
-  - Fixed GCC `-Waggressive-loop-optimizations` in `dot_f32_avx512f`/`dot_f32_avx2` under `-DBITSTRATA_RUNTIME_DISPATCH`.
-  - Updated `.github/workflows/ci.yml` to Node 24-compatible actions and 32/32 matrix including TSan; added `.github/workflows/manylinux-wheel.yml`.
+- **Zero-Bloat `fastscan=auto` Policy (`hub_graph.hpp`, `c_api.h`, `bitstrata_c_api.cpp`, `bench_bitstrata.cpp`, `python/bitstrata/__init__.py`)**:
+  - Added `FastScanMode { Auto, On, Off }` (`Auto` activates inline `FastScan-32` iff `orig_dim >= 256`).
+  - `D=128` indexes allocate **0 B** of `fastscan_blocks_` under `auto` or `off`, eliminating ~625 MiB of unused index/RSS bloat at 1M vectors.
+  - Skips duplicate `hub_fastscan_` / `hub_words_` allocations when inline `FastScan-32` covers every vertex.
+  - C-ABI `bs_set_fastscan(idx, enabled)` keeps its exact signature with tri-state semantics (`< 0` = auto, `0` = off, `> 0` = on); Python accepts `fastscan="auto" | True | False`.
+- **MAD-ANNS 2-Stage Software Prefetching (`hub_graph.hpp`)**:
+  - Stage-1 beam loop prefetches the next unexpanded vertex's `fastscan_offsets_`, `f_add_ptr`, and `fastscan_blocks_` header + first code cache line via `_MM_HINT_T0` / `__builtin_prefetch`.
+  - Stage-2 `FP32` and `Nested8` rerank loops use a 2-ahead (`i + 2`) prefetch pipeline.
+- **Release LTO & Native Apple Silicon CI**:
+  - Enabled gracefully guarded `-flto=auto` on `bench_bitstrata` and native `libbitstrata.so` in `Makefile` and `CMakeLists.txt` (`shared-portable` omits `-flto=auto` to avoid GCC 12 `lto1` pragma-drop on multi-target AVX-512 intrinsics headers).
+  - Added native `macos-15` (Apple Silicon ARM64 NEON) job to `.github/workflows/ci.yml`.
+- **Verification Expansion (`40/40` → `42/42`)**:
+  - `[TEST 41]`: Zero-bloat `fastscan=auto` (`D=128` == 0 B, `D=384` > 0 B, explicit `On`/`Off` overrides, `BSTRv600` save/load round-trip).
+  - `[TEST 42]`: High-D `D=960` `FastScan-32` + 2-stage prefetch (`1T == 8T == reversed`, recall parity vs `Off`, `Nested8` determinism).
+
+### Fixed
+- Removed `!hub_uses_turboslice_` / `!use_turboslice` blockers so `D >= 512` (`D=768/960/1536`) actually builds and executes inline `FastScan-32` Stage-1 alongside `TurboSlice` Stage-2 refinement.
+
+## [6.0 / Public v3.0.0] — "APEX / Leaderboard Breaker Edition"
+- Inline neighbor `FastScan-32` SIMD LUT engine (`fastscan32.hpp`), `PDX` vertical 4-dim progressive early-exit scanner (`pdx_scanner.hpp`), native `ColBERT`/`ColPali` `MaxSim`, ARM64 NEON backend, `BSTRv600` zero-copy `mmap`, `VIBE` adapter, manylinux wheel CI, Guards 1–3, and 40/40 verification suite.
+
+## [5.0 / Public v2.0.0] — "2027 Monster Upgrade"
+- Native `L2` / `Cosine` / `IP` (MIPS) metrics, cache-aware vertex reordering, filtered ANNS (`search_filtered`), dynamic `add`/`remove`/`compact`, zero-copy `BSTRv500` `mmap`, and 32/32 verification suite.
 
 ## [4.2 / Public v1.1.1] — Red-Team Forensic Hardening
 - Resolved RT-01..RT-10 (P0–P3) across persistence, overflow guards, strong exception safety, degenerate inputs, Python strict `float32`, and C-ABI hygiene. Expanded suite to 24/24 with ASan+UBSan and TSan.

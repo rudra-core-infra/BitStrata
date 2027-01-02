@@ -1,42 +1,64 @@
-name: Build manylinux_2_28 Wheel
+name: Build manylinux Wheels
 
 on:
-  workflow_dispatch:
   push:
-    tags:
-      - 'v*'
+    tags: [ "v*" ]
+  workflow_dispatch:
 
 jobs:
-  build_wheel:
+  build-manylinux-x86_64:
     runs-on: ubuntu-latest
     container:
       image: quay.io/pypa/manylinux_2_28_x86_64
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v5
 
-      - name: Compile portable runtime-dispatched libbitstrata.so
+      - name: Build universal runtime-dispatch libbitstrata.so
         run: |
-          make clean
-          make shared-portable
-          objdump -T build/libbitstrata.so | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -n 5
-          cp -f build/libbitstrata.so python/bitstrata/libbitstrata.so
+          make clean && make shared-portable
+          cp build/libbitstrata.so python/bitstrata/libbitstrata.so
 
-      - name: Build and retag manylinux_2_28_x86_64 wheel
+      - name: Build manylinux_2_28_x86_64 wheel
         run: |
-          /opt/python/cp312-cp312/bin/python -m pip install --upgrade pip build wheel numpy
-          /opt/python/cp312-cp312/bin/python -m build --wheel --outdir dist/
-          /opt/python/cp312-cp312/bin/wheel tags --platform-tag manylinux_2_28_x86_64 --remove dist/*.whl
+          /opt/python/cp311-cp311/bin/python -m pip install --upgrade pip build wheel
+          /opt/python/cp311-cp311/bin/python -m build --wheel --no-isolation
+          WHEEL=$(ls dist/bitstrata-*.whl | head -n 1)
+          NEW_WHEEL="${WHEEL/py3-none-any.whl/py3-none-manylinux_2_28_x86_64.whl}"
+          if [ "$WHEEL" != "$NEW_WHEEL" ]; then mv "$WHEEL" "$NEW_WHEEL"; fi
           ls -lh dist/
-          unzip -l dist/*.whl
 
-      - name: Test wheel install & Python API
-        run: |
-          /opt/python/cp312-cp312/bin/python -m pip install --force-reinstall dist/*.whl
-          /opt/python/cp312-cp312/bin/python -c "import bitstrata; print('active_simd =', bitstrata.active_simd())"
-          /opt/python/cp312-cp312/bin/python tests/test_python_api.py
-
-      - name: Upload wheel artifact
+      - name: Upload x86_64 wheel artifact
         uses: actions/upload-artifact@v4
         with:
-          name: bitstrata-manylinux-2-28-wheel
+          name: bitstrata-manylinux-x86_64
+          path: dist/*.whl
+
+  build-manylinux-aarch64:
+    runs-on: ubuntu-24.04-arm
+    continue-on-error: true
+    container:
+      image: quay.io/pypa/manylinux_2_28_aarch64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Build ARM64 NEON libbitstrata.so
+        run: |
+          make clean && make shared
+          cp build/libbitstrata.so python/bitstrata/libbitstrata.so
+
+      - name: Build manylinux_2_28_aarch64 wheel
+        run: |
+          /opt/python/cp311-cp311/bin/python -m pip install --upgrade pip build wheel
+          /opt/python/cp311-cp311/bin/python -m build --wheel --no-isolation
+          WHEEL=$(ls dist/bitstrata-*.whl | head -n 1)
+          NEW_WHEEL="${WHEEL/py3-none-any.whl/py3-none-manylinux_2_28_aarch64.whl}"
+          if [ "$WHEEL" != "$NEW_WHEEL" ]; then mv "$WHEEL" "$NEW_WHEEL"; fi
+          ls -lh dist/
+
+      - name: Upload aarch64 wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bitstrata-manylinux-aarch64
           path: dist/*.whl

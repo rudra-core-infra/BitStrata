@@ -11,9 +11,11 @@
 #include "bitstrata/c_api.h"
 #include "bitstrata/compressed_csr.hpp"
 #include "bitstrata/dataset_io.hpp"
+#include "bitstrata/fastscan32.hpp"
 #include "bitstrata/fht_kac.hpp"
 #include "bitstrata/hub_graph.hpp"
 #include "bitstrata/l1_visited.hpp"
+#include "bitstrata/pdx_scanner.hpp"
 #include "bitstrata/progressive_scanner.hpp"
 #include "bitstrata/rabitq_codec.hpp"
 #include "bitstrata/simd_kernels.hpp"
@@ -2158,7 +2160,7 @@ static void test_bstrv500_mmap_and_legacy_compat() {
     const std::string p_v3 = "/tmp/bitstrata_v310_compat.bstr";
     const std::string p_bad = "/tmp/bitstrata_v500_bad.bstr";
 
-    g.save_index(p_v5);
+    g.save_index_legacy_v500(p_v5);
     g.save_index_legacy_v400(p_v4);
     g.save_index_legacy_v310(p_v3);
 
@@ -2339,8 +2341,783 @@ static void test_static_l2_hotloop_sanity() {
     std::cout << "  PASS (Static <false, false> L2 hot-loop sanity verified)\n";
 }
 
+static void test_fastscan32_bit_exactness() {
+    std::cout << "[TEST 33] FastScan-32 SIMD LUT bit-exactness across D={64,128,768,960,1536}...\n";
+    const size_t dims[] = {64, 128, 768, 960, 1536};
+    std::mt19937 rng(33331U);
+    std::uniform_int_distribution<int> qdist(0, 15);
+    std::uniform_int_distribution<int> bdist(0, 1);
+
+    size_t mismatches = 0;
+    for (size_t dim : dims) {
+        const size_t d_pad = round_up_alignment(dim, 64ULL);
+        const size_t num_groups4 = d_pad / 4U;
+        const size_t num_words = d_pad / 64U;
+
+        std::vector<uint8_t> packed(num_groups4 * 16U, 0);
+        for (uint32_t lane = 0; lane < 32U; ++lane) {
+            std::vector<uint64_t> words(num_words, 0ULL);
+            for (size_t bi = 0; bi < d_pad; ++bi) {
+                if (bdist(rng)) words[bi >> 6] |= (1ULL << (bi & 63U));
+            }
+            pack_fastscan32_lane_codes(packed.data(), num_groups4, lane, words.data());
+        }
+
+        std::vector<uint8_t> q_u(d_pad, 0);
+        for (size_t i = 0; i < d_pad; ++i) q_u[i] = static_cast<uint8_t>(qdist(rng));
+        std::vector<uint8_t> lut(num_groups4 * 16U, 0);
+        prepare_query_fastscan32(q_u.data(), d_pad, lut.data());
+
+        int32_t ref[32]{};
+        int32_t got[32]{};
+        score_fastscan32_scalar(packed.data(), num_groups4, lut.data(), ref);
+        score_fastscan32_block(packed.data(), num_groups4, lut.data(), got);
+        for (int i = 0; i < 32; ++i) {
+            if (ref[i] != got[i]) ++mismatches;
+        }
+    }
+    check_true(mismatches == 0, "FastScan-32 SIMD != scalar reference");
+    std::cout << "  simd=" << active_simd_name() << "  mismatches=" << mismatches << "\n";
+    std::cout << "  PASS (FastScan-32 bit-exact across 5 dimensions)\n";
+}
+
+static void test_fastscan32_graph_determinism_and_qps() {
+    std::cout << "[TEST 34] FastScan-32 graph search (R@10 >= 0.95, 1T==8T==rev, QPS vs off)...\n";
+    SyntheticConfig sc;
+    sc.num_base = 2048;
+    sc.num_queries = 64;
+    sc.dim = 128;
+    sc.num_clusters = 16;
+    sc.cluster_spread = 1.0f;
+    sc.intra_std = 0.65f;
+    sc.anisotropy_ratio = 5.0f;
+    sc.seed = 34341U;
+    const auto ds = generate_clustered_anisotropic(sc);
+    const auto gt = compute_exact_gt(ds.base, ds.queries, 10);
+
+    HubGraphConfig hc;
+    hc.R = 32; hc.L_build = 80; hc.builder = BuilderKind::PiPNN;
+    hc.build_nested8 = true; hc.build_threads = 4; hc.fastscan_mode = FastScanMode::On;
+    HubGraphIndex g;
+    (void)g.build(ds.base.data.data(), ds.base.count, sc.dim, hc);
+    check_true(g.has_inline_fastscan(), "Expected inline FastScan-32 blocks to be built");
+    check_true(g.fastscan_bytes() > 0, "Expected non-zero fastscan_bytes()");
+
+    GraphSearchConfig gc;
+    gc.k = 10; gc.ef_min = 64; gc.ef_max = 128; gc.patience = 24;
+    gc.adaptive_ef = false; gc.rerank_k = 32; gc.rerank_mode = RerankMode::Fp32;
+
+    std::vector<Candidate> r1, r8, rrev, roff;
+    gc.prefilter = PrefilterMode::Plane0;
+    gc.fastscan_mode = FastScanMode::On;
+    gc.threads = 1;
+    const auto m1 = g.search_batch(ds.queries, gc, r1, &gt, ds.base.data.data());
+    gc.threads = 8;
+    const auto m8 = g.search_batch(ds.queries, gc, r8, &gt, ds.base.data.data());
+
+    // Reversed query order determinism check.
+    VectorSetF32 rev_q;
+    rev_q.count = ds.queries.count;
+    rev_q.dim = ds.queries.dim;
+    rev_q.data.resize(ds.queries.data.size());
+    for (size_t i = 0; i < rev_q.count; ++i) {
+        const size_t src_i = rev_q.count - 1U - i;
+        std::memcpy(rev_q.data.data() + i * rev_q.dim,
+                    ds.queries.data.data() + src_i * rev_q.dim,
+                    rev_q.dim * sizeof(float));
+    }
+    const auto mrev = g.search_batch(rev_q, gc, rrev, nullptr, ds.base.data.data());
+    (void)mrev;
+    bool rev_ok = true;
+    for (size_t i = 0; i < rev_q.count; ++i) {
+        const size_t src_i = rev_q.count - 1U - i;
+        for (size_t j = 0; j < gc.k; ++j) {
+            const auto& a = r1[src_i * gc.k + j];
+            const auto& b = rrev[i * gc.k + j];
+            if (a.id != b.id || std::memcmp(&a.dist, &b.dist, sizeof(float)) != 0) {
+                rev_ok = false;
+            }
+        }
+    }
+    check_true(m1.checksum == m8.checksum, "FastScan-32 1T != 8T");
+    check_true(rev_ok, "FastScan-32 reversed query order mismatch");
+    check_true(m8.recall_at_k >= 0.95, "FastScan-32 R@10 < 0.95");
+
+    gc.fastscan_mode = FastScanMode::Off;
+    gc.threads = 8;
+    const auto moff = g.search_batch(ds.queries, gc, roff, &gt, ds.base.data.data());
+
+    std::cout << "  FS32=ON:  R@10=" << std::fixed << std::setprecision(4) << m8.recall_at_k
+              << "  QPS(8T)=" << std::setprecision(1) << m8.qps
+              << "  bytes=" << g.fastscan_bytes() << "\n"
+              << "  Plane0:   R@10=" << std::setprecision(4) << moff.recall_at_k
+              << "  QPS(8T)=" << std::setprecision(1) << moff.qps
+              << "  1T==8T==rev=PASS\n";
+    std::cout << "  PASS (FastScan-32 graph search verified)\n";
+}
+
+static void test_pdx_vertical_pruning() {
+    std::cout << "[TEST 35] PDX vertical 4-dim progressive early-exit pruning (D=256)...\n";
+    constexpr size_t N = 2048;
+    constexpr size_t D = 256;
+    constexpr size_t Q = 32;
+    constexpr uint32_t K = 10;
+
+    SyntheticConfig sc;
+    sc.num_base = N;
+    sc.num_queries = Q;
+    sc.dim = D;
+    sc.num_clusters = 32;
+    sc.cluster_spread = 2.0f;
+    sc.intra_std = 0.5f;
+    sc.anisotropy_ratio = 4.0f;
+    sc.seed = 35351U;
+    const auto ds = generate_clustered_anisotropic(sc);
+    const auto gt = compute_exact_gt(ds.base, ds.queries, K);
+
+    RaBitQParams rp;
+    rp.rot_seed = 35352U;
+    RaBitQIndex codec;
+    codec.build(ds.base.data.data(), N, D, rp);
+
+    PdxIndex pdx;
+    pdx.build_with_codec(ds.base.data.data(), N, D, codec);
+    check_true(!pdx.empty() && pdx.num_vectors() == N && pdx.d_pad() == codec.d_pad(),
+               "PdxIndex build metadata mismatch");
+
+    const size_t d_pad = codec.d_pad();
+    std::vector<float> q_centered(d_pad, 0.0f);
+    std::vector<float> q_rot(d_pad, 0.0f);
+    std::vector<int8_t> q_i8(d_pad, 0);
+    constexpr uint32_t kCand = 32;
+    std::vector<Candidate> top_cand(kCand);
+    std::vector<Candidate> top_full(kCand);
+
+    PdxScanStats total;
+    size_t hits_rerank = 0;
+    size_t hits_vs_full = 0;
+    const float* centroid = codec.centroid_buf().data();
+    for (size_t qi = 0; qi < Q; ++qi) {
+        const float* q = ds.queries.data.data() + qi * D;
+        for (size_t d = 0; d < D; ++d) q_centered[d] = q[d] - centroid[d];
+        for (size_t d = D; d < d_pad; ++d) q_centered[d] = 0.0f;
+        codec.rotator().rotate_padded(q_centered.data(), d_pad, q_rot.data());
+
+        double qn2 = 0.0;
+        float q_max = 0.0f;
+        for (size_t d = 0; d < d_pad; ++d) {
+            qn2 += static_cast<double>(q_rot[d]) * static_cast<double>(q_rot[d]);
+            q_max = std::max(q_max, std::fabs(q_rot[d]));
+        }
+        const float q_norm = static_cast<float>(std::sqrt(qn2));
+        const float q_scale = q_max * (1.0f / 127.0f);
+        const float inv_qs = (q_max > 1e-12f) ? (127.0f / q_max) : 0.0f;
+        for (size_t d = 0; d < d_pad; ++d) {
+            q_i8[d] = static_cast<int8_t>(std::clamp<long>(std::lrintf(q_rot[d] * inv_qs), -127L, 127L));
+        }
+
+        const PdxScanStats st = pdx.scan_progressive(
+            q_rot.data(), q_i8.data(), q_scale, q_norm, kCand, 4.0f, nullptr, 0, top_cand.data());
+        (void)pdx.scan_progressive(
+            q_rot.data(), q_i8.data(), q_scale, q_norm, kCand, 100.0f, nullptr, 0, top_full.data());
+        total.candidates_checked += st.candidates_checked;
+        total.candidates_pruned += st.candidates_pruned;
+        total.dims_evaluated += st.dims_evaluated;
+        total.dims_total += st.dims_total;
+
+        // Zero-loss check: top-K pruned == top-K unpruned quantized PDX scan.
+        std::unordered_set<uint32_t> full_set;
+        for (uint32_t j = 0; j < K; ++j) full_set.insert(top_full[j].id);
+        for (uint32_t j = 0; j < K; ++j) {
+            if (full_set.count(top_cand[j].id)) ++hits_vs_full;
+        }
+
+        // Exact FP32 rerank of the kCand=32 PDX survivors.
+        std::vector<Candidate> reranked(kCand);
+        for (uint32_t j = 0; j < kCand; ++j) {
+            const uint32_t cid = top_cand[j].id;
+            const float* bv = ds.base.data.data() + static_cast<size_t>(cid) * D;
+            float dist = 0.0f;
+            for (size_t d = 0; d < D; ++d) {
+                const float diff = q[d] - bv[d];
+                dist += diff * diff;
+            }
+            reranked[j] = Candidate{dist, cid};
+        }
+        std::sort(reranked.begin(), reranked.end(), [](const Candidate& a, const Candidate& b) {
+            if (a.dist != b.dist) return a.dist < b.dist;
+            return a.id < b.id;
+        });
+
+        std::unordered_set<uint32_t> gt_set;
+        for (size_t j = 0; j < K; ++j) gt_set.insert(static_cast<uint32_t>(gt.data[qi * K + j]));
+        for (uint32_t j = 0; j < K; ++j) {
+            if (gt_set.count(reranked[j].id)) ++hits_rerank;
+        }
+    }
+
+    const double recall_rerank = static_cast<double>(hits_rerank) / static_cast<double>(Q * K);
+    const double recall_vs_full = static_cast<double>(hits_vs_full) / static_cast<double>(Q * K);
+    const double prune_ratio = total.dim_prune_ratio();
+    check_true(recall_vs_full >= 0.999, "PDX progressive pruning lost exact quantized top-10");
+    check_true(recall_rerank >= 0.99, "PDX progressive + FP32 rerank R@10 < 0.99");
+    check_true(prune_ratio > 0.0, "PDX dim_prune_ratio must be > 0");
+    std::cout << "  R@10(rerank32)=" << std::fixed << std::setprecision(4) << recall_rerank
+              << "  zero_loss_vs_full=" << recall_vs_full
+              << "  dim_prune=" << std::setprecision(2) << (prune_ratio * 100.0) << "%"
+              << "  pruned_cands=" << total.candidates_pruned << "/" << total.candidates_checked
+              << "  bytes=" << pdx.size_bytes() << "\n";
+    std::cout << "  PASS (PDX vertical 4-dim progressive pruning verified)\n";
+}
+
+static void test_multivector_colbert_maxsim() {
+    std::cout << "[TEST 36] Native Multi-Vector ColBERT/ColPali MaxSim (FP32 + drop_raw)...\n";
+    constexpr size_t N_DOCS = 80;
+    constexpr size_t TOKS_PER_DOC = 8;
+    constexpr size_t N_TOKS = N_DOCS * TOKS_PER_DOC;
+    constexpr size_t D = 64;
+    constexpr size_t N_Q = 16;
+    constexpr size_t Q_TOKS = 4;
+    constexpr uint32_t K_DOCS = 10;
+
+    std::mt19937 rng(36361U);
+    std::normal_distribution<float> gauss(0.0f, 1.0f);
+    std::normal_distribution<float> noise(0.0f, 0.25f);
+
+    std::vector<float> doc_tokens(N_TOKS * D);
+    std::vector<uint64_t> doc_offsets(N_DOCS + 1U, 0ULL);
+    for (size_t d_i = 0; d_i < N_DOCS; ++d_i) {
+        doc_offsets[d_i] = static_cast<uint64_t>(d_i * TOKS_PER_DOC);
+        std::vector<float> topic(D);
+        for (size_t c = 0; c < D; ++c) topic[c] = gauss(rng);
+        for (size_t t = 0; t < TOKS_PER_DOC; ++t) {
+            float* dst = doc_tokens.data() + (d_i * TOKS_PER_DOC + t) * D;
+            double n2 = 0.0;
+            for (size_t c = 0; c < D; ++c) {
+                dst[c] = topic[c] + noise(rng);
+                n2 += static_cast<double>(dst[c]) * static_cast<double>(dst[c]);
+            }
+            const float inv = 1.0f / static_cast<float>(std::sqrt(n2));
+            for (size_t c = 0; c < D; ++c) dst[c] *= inv;
+        }
+    }
+    doc_offsets[N_DOCS] = static_cast<uint64_t>(N_TOKS);
+
+    HubGraphConfig hc;
+    hc.R = 32; hc.L_build = 80; hc.builder = BuilderKind::PiPNN;
+    hc.metric = Metric::Cosine; hc.build_nested8 = true; hc.build_threads = 4;
+    HubGraphIndex g;
+    (void)g.build(doc_tokens.data(), N_TOKS, D, hc);
+    g.set_doc_offsets(doc_offsets.data(), N_DOCS);
+    check_true(g.has_doc_offsets() && g.num_docs() == N_DOCS, "doc_offsets metadata mismatch");
+
+    size_t hits_fp32 = 0;
+    size_t hits_quant = 0;
+    for (size_t qi = 0; qi < N_Q; ++qi) {
+        const size_t target_doc = (qi * 5U) % N_DOCS;
+        std::vector<float> q_toks(Q_TOKS * D);
+        for (size_t qt = 0; qt < Q_TOKS; ++qt) {
+            const float* src = doc_tokens.data() + (target_doc * TOKS_PER_DOC + (qt % TOKS_PER_DOC)) * D;
+            float* dst = q_toks.data() + qt * D;
+            double n2 = 0.0;
+            for (size_t c = 0; c < D; ++c) {
+                dst[c] = src[c] + 0.08f * gauss(rng);
+                n2 += static_cast<double>(dst[c]) * static_cast<double>(dst[c]);
+            }
+            const float inv = 1.0f / static_cast<float>(std::sqrt(n2));
+            for (size_t c = 0; c < D; ++c) dst[c] *= inv;
+        }
+
+        // Exact brute-force MaxSim ground truth.
+        std::vector<std::pair<float, uint32_t>> bf;
+        bf.reserve(N_DOCS);
+        for (size_t di = 0; di < N_DOCS; ++di) {
+            float score = 0.0f;
+            for (size_t qt = 0; qt < Q_TOKS; ++qt) {
+                const float* qv = q_toks.data() + qt * D;
+                float best = -std::numeric_limits<float>::infinity();
+                for (uint64_t ti = doc_offsets[di]; ti < doc_offsets[di + 1U]; ++ti) {
+                    const float* dv = doc_tokens.data() + ti * D;
+                    float dot = 0.0f;
+                    for (size_t c = 0; c < D; ++c) dot += qv[c] * dv[c];
+                    if (dot > best) best = dot;
+                }
+                score += best;
+            }
+            bf.emplace_back(score, static_cast<uint32_t>(di));
+        }
+        std::sort(bf.begin(), bf.end(), [](const auto& a, const auto& b) {
+            if (a.first != b.first) return a.first > b.first;
+            return a.second < b.second;
+        });
+        std::unordered_set<uint32_t> gt_set;
+        for (uint32_t k = 0; k < K_DOCS; ++k) gt_set.insert(bf[k].second);
+
+        uint32_t ids_fp32[K_DOCS]{}, ids_quant[K_DOCS]{};
+        float sc_fp32[K_DOCS]{}, sc_quant[K_DOCS]{};
+        g.search_multivector(q_toks.data(), Q_TOKS, K_DOCS, 48, 96, 4,
+                             ids_fp32, sc_fp32, doc_tokens.data());
+        g.search_multivector(q_toks.data(), Q_TOKS, K_DOCS, 48, 96, 4,
+                             ids_quant, sc_quant, nullptr);
+
+        for (uint32_t k = 0; k < K_DOCS; ++k) {
+            if (k > 0) {
+                check_true(sc_fp32[k - 1] >= sc_fp32[k], "FP32 MaxSim scores not descending");
+                check_true(sc_quant[k - 1] >= sc_quant[k], "Quantized MaxSim scores not descending");
+            }
+            if (gt_set.count(ids_fp32[k])) ++hits_fp32;
+            if (gt_set.count(ids_quant[k])) ++hits_quant;
+        }
+    }
+
+    const double r_fp32 = static_cast<double>(hits_fp32) / static_cast<double>(N_Q * K_DOCS);
+    const double r_quant = static_cast<double>(hits_quant) / static_cast<double>(N_Q * K_DOCS);
+    check_true(r_fp32 >= 0.95, "MaxSim FP32 R@10 < 0.95");
+    check_true(r_quant >= 0.90, "MaxSim quantized (drop_raw) R@10 < 0.90");
+    std::cout << "  MaxSim FP32 R@10=" << std::fixed << std::setprecision(4) << r_fp32
+              << "  Quantized R@10=" << r_quant << "  descending=PASS\n";
+    std::cout << "  PASS (Native ColBERT/ColPali MaxSim verified)\n";
+}
+
+static void test_bstrv600_persistence_and_compat() {
+    std::cout << "[TEST 37] BSTRv600 persistence (FastScan+doc_offsets+mmap) & v500/v400/v310 compat...\n";
+    SyntheticConfig sc;
+    sc.num_base = 512;
+    sc.num_queries = 24;
+    sc.dim = 128;
+    sc.num_clusters = 16;
+    sc.seed = 37371U;
+    const auto ds = generate_clustered_anisotropic(sc);
+
+    HubGraphConfig hc;
+    hc.R = 32; hc.L_build = 80; hc.builder = BuilderKind::PiPNN;
+    hc.metric = Metric::L2; hc.build_nested8 = true; hc.build_threads = 4;
+    hc.fastscan_mode = FastScanMode::On;
+    HubGraphIndex g;
+    (void)g.build(ds.base.data.data(), sc.num_base, sc.dim, hc);
+
+    std::vector<uint64_t> doc_offsets(65);
+    for (size_t i = 0; i <= 64; ++i) doc_offsets[i] = static_cast<uint64_t>(i * 8U);
+    g.set_doc_offsets(doc_offsets.data(), 64);
+
+    const std::string p_v6 = "/tmp/bitstrata_v600_test.bstr";
+    const std::string p_v5 = "/tmp/bitstrata_v600_c_v5.bstr";
+    const std::string p_v4 = "/tmp/bitstrata_v600_c_v4.bstr";
+    const std::string p_v3 = "/tmp/bitstrata_v600_c_v3.bstr";
+    const std::string p_bad = "/tmp/bitstrata_v600_bad.bstr";
+
+    g.save_index(p_v6);
+    g.save_index_legacy_v500(p_v5);
+    g.save_index_legacy_v400(p_v4);
+    g.save_index_legacy_v310(p_v3);
+
+    GraphSearchConfig gc;
+    gc.k = 10; gc.ef_min = 64; gc.ef_max = 128; gc.patience = 24;
+    gc.adaptive_ef = false; gc.rerank_k = 32; gc.rerank_mode = RerankMode::Nested8;
+    gc.fastscan_mode = FastScanMode::On; gc.threads = 4;
+
+    std::vector<Candidate> r_ref, r_heap, r_mmap, r_v5, r_v4, r_v3;
+    const auto m_ref = g.search_batch(ds.queries, gc, r_ref, nullptr, nullptr);
+
+    HubGraphIndex g_heap, g_mmap, g_v5, g_v4, g_v3;
+    g_heap.load_index(p_v6, false);
+    g_mmap.load_index(p_v6, true);
+    check_true(g_heap.loaded_format_version() == kFormatVersionV600, "Expected v600");
+    check_true(g_heap.has_inline_fastscan() && g_heap.has_doc_offsets() && g_heap.num_docs() == 64,
+               "BSTRv600 heap load lost FastScan or doc_offsets");
+    check_true(g_mmap.loaded_format_version() == kFormatVersionV600, "Expected v600 mmap");
+    check_true(g_mmap.is_mmapped() && g_mmap.has_inline_fastscan() && g_mmap.has_doc_offsets(),
+               "BSTRv600 mmap load lost mmap/FastScan/doc_offsets");
+
+    const auto m_heap = g_heap.search_batch(ds.queries, gc, r_heap, nullptr, nullptr);
+    const auto m_mmap = g_mmap.search_batch(ds.queries, gc, r_mmap, nullptr, nullptr);
+    check_true(m_heap.checksum == m_ref.checksum, "BSTRv600 heap checksum mismatch");
+    check_true(m_mmap.checksum == m_ref.checksum, "BSTRv600 mmap checksum mismatch");
+
+    // Verify backward compatibility with v500, v400, and v310.
+    g_v5.load_index(p_v5, false);
+    g_v4.load_index(p_v4, false);
+    g_v3.load_index(p_v3, false);
+    check_true(g_v5.loaded_format_version() == HubGraphIndex::kFormatVersionV500, "Expected v500");
+    check_true(g_v4.loaded_format_version() == HubGraphIndex::kFormatVersionV400, "Expected v400");
+    check_true(g_v3.loaded_format_version() == HubGraphIndex::kFormatVersionV310, "Expected v310");
+    (void)g_v5.search_batch(ds.queries, gc, r_v5, nullptr, nullptr);
+    (void)g_v4.search_batch(ds.queries, gc, r_v4, nullptr, nullptr);
+    gc.rerank_k = 0; gc.rerank_mode = RerankMode::None;
+    (void)g_v3.search_batch(ds.queries, gc, r_v3, nullptr, nullptr);
+
+    // Corrupt header, payload bit-flip, and truncated file must all throw.
+    std::vector<uint8_t> good;
+    {
+        std::ifstream ifs(p_v6, std::ios::binary | std::ios::ate);
+        const auto sz = static_cast<size_t>(ifs.tellg());
+        ifs.seekg(0, std::ios::beg);
+        good.resize(sz);
+        ifs.read(reinterpret_cast<char*>(good.data()), static_cast<std::streamsize>(sz));
+    }
+    auto expect_bad = [&](const std::vector<uint8_t>& buf, const char* msg) {
+        {
+            std::ofstream ofs(p_bad, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+        }
+        bool threw = false;
+        try {
+            HubGraphIndex bad;
+            bad.load_index(p_bad, true);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        check_true(threw, msg);
+    };
+    expect_bad(std::vector<uint8_t>(good.begin(), good.begin() + 64), "Truncated BSTRv600 accepted");
+    {
+        auto b = good;
+        b[0] ^= 0x01U;  // corrupt magic header
+        expect_bad(b, "Corrupt BSTRv600 header accepted");
+    }
+    {
+        auto b = good;
+        b[b.size() - 1U] ^= 0x5AU;  // flip payload byte
+        expect_bad(b, "Corrupt BSTRv600 payload accepted");
+    }
+    {
+        // Corrupt a byte inside the FastScan/doc_offsets tail region.
+        auto b = good;
+        const size_t pos = b.size() > 16U ? (b.size() - 12U) : 0U;
+        b[pos] ^= 0xFFU;
+        expect_bad(b, "Corrupt BSTRv600 tail section accepted");
+    }
+
+    std::remove(p_v6.c_str());
+    std::remove(p_v5.c_str());
+    std::remove(p_v4.c_str());
+    std::remove(p_v3.c_str());
+    std::remove(p_bad.c_str());
+    std::cout << "  BSTRv600(heap+mmap)=PASS  v500/v400/v310=PASS  corrupt_reject=PASS\n";
+    std::cout << "  PASS (BSTRv600 persistence & backward compat verified)\n";
+}
+
+static void test_c_api_bs_add_mips_spike_and_guards() {
+    std::cout << "[TEST 38] C-ABI bs_add MIPS 10x norm-spike UAF guard & bs_drop_raw guard...\n";
+    bs_index_t* unfitted = bs_create_ex(64, 0, "pipnn", "auto", 4, 2.2f, "ip");
+    check_true(unfitted != nullptr, bs_last_error());
+    // Guard 2: bs_drop_raw must reject unfitted index (as well as nullptr).
+    check_true(bs_drop_raw(nullptr) != 0, "bs_drop_raw(nullptr) accepted");
+    check_true(bs_drop_raw(unfitted) != 0, "bs_drop_raw on unfitted index accepted");
+
+    constexpr size_t N = 128;
+    constexpr size_t D = 64;
+    constexpr size_t K = 5;
+    std::mt19937 rng(38381U);
+    std::normal_distribution<float> gauss(0.0f, 1.0f);
+    std::vector<float> xb(N * D);
+    for (float& v : xb) v = gauss(rng);
+
+    check_true(bs_fit(unfitted, xb.data(), N, 2) == 0, bs_last_error());
+    check_true(bs_set_fastscan(unfitted, 1) == 0, bs_last_error());
+
+    // Guard 1: Trigger MIPS norm-spike rebuild while raw_fp32 reallocates via reserve().
+    // Adding 128 vectors with 10x norm forces both vector reallocation and max-norm rebuild.
+    std::vector<float> spike(128 * D);
+    for (size_t i = 0; i < spike.size(); ++i) spike[i] = gauss(rng) * 10.0f;
+    uint64_t start_id = 0;
+    check_true(bs_add(unfitted, spike.data(), 128, &start_id) == 0 && start_id == N, bs_last_error());
+
+    uint64_t live = 0;
+    check_true(bs_live_count(unfitted, &live) == 0 && live == N + 128, "live_count after MIPS spike");
+
+    uint32_t ids[K]{};
+    float dists[K]{};
+    check_true(bs_search(unfitted, spike.data(), 1, K, 64, 16, "fp32", 1, 2, ids, dists) == 0,
+               bs_last_error());
+    check_true(ids[0] == static_cast<uint32_t>(N), "MIPS spike top-1 should match inserted vector");
+
+    check_true(bs_drop_raw(unfitted) == 0, bs_last_error());
+    bs_destroy(unfitted);
+    std::cout << "  PASS (bs_add MIPS norm-spike UAF guard & bs_drop_raw guard verified)\n";
+}
+
+static void test_mmap_dynamic_lifecycle_to_empty() {
+    std::cout << "[TEST 39] C-ABI mmap(PROT_READ) -> remove -> add -> compact -> 100% delete -> empty search...\n";
+    constexpr size_t N = 128;
+    constexpr size_t D = 64;
+    constexpr size_t Q = 4;
+    constexpr size_t K = 5;
+    std::mt19937 rng(39391U);
+    std::normal_distribution<float> gauss(0.0f, 1.0f);
+    std::vector<float> xb(N * D), xadd(16 * D), xq(Q * D);
+    for (float& v : xb) v = gauss(rng);
+    for (float& v : xadd) v = gauss(rng);
+    for (float& v : xq) v = gauss(rng);
+
+    const std::string path = "/tmp/bitstrata_v60_mmap_dyn.bstr";
+    {
+        bs_index_t* src = bs_create_ex(static_cast<int>(D), 0, "pipnn", "auto", 4, 2.2f, "l2");
+        check_true(src != nullptr, bs_last_error());
+        check_true(bs_fit(src, xb.data(), N, 2) == 0, bs_last_error());
+        check_true(bs_save(src, path.c_str()) == 0, bs_last_error());
+        bs_destroy(src);
+    }
+
+    bs_index_t* idx = bs_create_ex(static_cast<int>(D), 0, "pipnn", "auto", 4, 2.2f, "l2");
+    check_true(bs_load_mmap(idx, path.c_str(), nullptr, 0, 1) == 0, bs_last_error());
+
+    // Mutate mmap-loaded index: remove, add, compact, then delete 100% and compact.
+    std::vector<uint64_t> del_first = {0, 1, 2, 3, 4, 5};
+    check_true(bs_remove(idx, del_first.data(), del_first.size()) == 0, bs_last_error());
+    uint64_t add_start = 0;
+    check_true(bs_add(idx, xadd.data(), 16, &add_start) == 0, bs_last_error());
+    check_true(bs_compact(idx, 2) == 0, bs_last_error());
+
+    uint64_t live = 0;
+    check_true(bs_live_count(idx, &live) == 0 && live == (N - 6 + 16), "Post-compact live count mismatch");
+
+    // Delete 100% of remaining vectors (compact preserves original external IDs).
+    std::vector<uint64_t> all_ids;
+    all_ids.reserve(live);
+    for (uint64_t i = 6; i < N; ++i) all_ids.push_back(i);
+    for (uint64_t i = 0; i < 16; ++i) all_ids.push_back(add_start + i);
+    check_true(bs_remove(idx, all_ids.data(), all_ids.size()) == 0, bs_last_error());
+    check_true(bs_compact(idx, 2) == 0, bs_last_error());
+    check_true(bs_live_count(idx, &live) == 0 && live == 0, "Expected 0 live vectors after 100% delete");
+
+    std::vector<uint32_t> ids(Q * K, 0);
+    std::vector<float> dists(Q * K, 0.0f);
+    check_true(bs_search(idx, xq.data(), Q, K, 32, 0, "none", 1, 2, ids.data(), dists.data()) == 0,
+               bs_last_error());
+    for (size_t i = 0; i < Q * K; ++i) {
+        check_true(ids[i] == std::numeric_limits<uint32_t>::max() &&
+                       std::isinf(dists[i]) && dists[i] > 0.0f,
+                   "Empty index search must return (UINT32_MAX, +inf) sentinels");
+    }
+
+    bs_destroy(idx);
+    std::remove(path.c_str());
+    std::cout << "  PASS (mmap PROT_READ -> remove/add/compact -> 100% delete -> sentinels verified)\n";
+}
+
+static void test_odd_dims_x_metrics_v6() {
+    std::cout << "[TEST 40] Odd dims {1,3,7,17,33,65,129,257} x {l2,cosine,ip} (FS32+PDX+MaxSim)...\n";
+    const size_t dims[] = {1, 3, 7, 17, 33, 65, 129, 257};
+    const Metric metrics[] = {Metric::L2, Metric::Cosine, Metric::IP};
+    constexpr size_t N = 96;
+    constexpr size_t Q = 6;
+    constexpr uint32_t K = 5;
+
+    std::mt19937 rng(40401U);
+    std::normal_distribution<float> gauss(0.0f, 1.0f);
+
+    for (size_t dim : dims) {
+        VectorSetF32 base, queries;
+        base.count = N; base.dim = dim; base.data.resize(N * dim);
+        queries.count = Q; queries.dim = dim; queries.data.resize(Q * dim);
+        for (float& v : base.data) v = gauss(rng);
+        for (float& v : queries.data) v = gauss(rng);
+
+        for (Metric metric : metrics) {
+            HubGraphConfig hc;
+            hc.R = 16; hc.L_build = 32; hc.builder = BuilderKind::PiPNN;
+            hc.metric = metric; hc.build_nested8 = true; hc.build_threads = 2;
+            hc.fastscan_mode = FastScanMode::On;
+            HubGraphIndex g;
+            (void)g.build(base.data.data(), N, dim, hc);
+
+            GraphSearchConfig gc;
+            gc.k = K; gc.ef_min = 32; gc.ef_max = 64; gc.patience = 16;
+            gc.adaptive_ef = false; gc.rerank_k = 16; gc.rerank_mode = RerankMode::Fp32;
+            gc.fastscan_mode = FastScanMode::On; gc.threads = 2;
+            std::vector<Candidate> out;
+            (void)g.search_batch(queries, gc, out, nullptr, base.data.data());
+            for (const auto& c : out) {
+                check_true(c.id < N && std::isfinite(c.dist), "Odd-dim FastScan-32 search produced bad output");
+            }
+
+            // MaxSim sanity (12 docs x 8 tokens = 96).
+            std::vector<uint64_t> doc_offs(13);
+            for (size_t i = 0; i <= 12; ++i) doc_offs[i] = static_cast<uint64_t>(i * 8U);
+            g.set_doc_offsets(doc_offs.data(), 12);
+            uint32_t dids[K]{};
+            float dscores[K]{};
+            g.search_multivector(queries.data.data(), 2, K, 16, 32, 2, dids, dscores, base.data.data());
+            for (uint32_t j = 0; j < K; ++j) {
+                check_true(dids[j] < 12U && std::isfinite(dscores[j]),
+                           "Odd-dim MaxSim produced invalid doc_id/score");
+            }
+
+            // PDX progressive scan sanity on L2.
+            if (metric == Metric::L2) {
+                PdxIndex pdx;
+                g.build_pdx_index(base.data.data(), N, dim, pdx);
+                check_true(pdx.num_vectors() == N, "Odd-dim PdxIndex vector count mismatch");
+                const size_t d_pad = pdx.d_pad();
+                std::vector<float> q_rot(d_pad, 0.0f);
+                std::vector<int8_t> q_i8(d_pad, 0);
+                for (size_t d = 0; d < dim; ++d) {
+                    q_rot[d] = queries.data[d];
+                    q_i8[d] = static_cast<int8_t>(std::clamp<long>(std::lrintf(queries.data[d] * 32.0f), -127L, 127L));
+                }
+                Candidate topk[K]{};
+                const auto st = pdx.scan_progressive(q_rot.data(), q_i8.data(), 1.0f / 32.0f,
+                                                     1.0f, K, 4.0f, nullptr, 0, topk);
+                check_true(st.candidates_checked == N && topk[0].id < N,
+                           "Odd-dim PDX scan produced invalid output");
+            }
+        }
+    }
+    std::cout << "  PASS (24 odd-dim x metric combos with FastScan-32 + PDX + MaxSim verified)\n";
+}
+
+static void test_zero_bloat_fastscan_auto() {
+    std::cout << "[TEST 41] Zero-bloat fastscan=auto (D=128 -> 0 B, D=384+ -> >0 B, On/Off overrides, BSTRv600 round-trip)...\n";
+    auto make_ds = [](size_t n, size_t d, size_t q, uint32_t seed) {
+        SyntheticConfig sc;
+        sc.num_base = n;
+        sc.num_queries = q;
+        sc.dim = d;
+        sc.num_clusters = 16;
+        sc.cluster_spread = 1.0f;
+        sc.intra_std = 0.65f;
+        sc.anisotropy_ratio = 4.0f;
+        sc.seed = seed;
+        return generate_clustered_anisotropic(sc);
+    };
+
+    const auto ds128 = make_ds(512, 128, 16, 41411U);
+    const auto ds384 = make_ds(512, 384, 16, 41412U);
+
+    auto run_case = [](const SyntheticDataset& ds, FastScanMode mode, bool expect_fs, const char* path, const char* label) {
+        HubGraphConfig hc;
+        hc.R = 24; hc.L_build = 64; hc.builder = BuilderKind::PiPNN;
+        hc.build_nested8 = true; hc.build_threads = 4;
+        hc.fastscan_mode = mode;
+        HubGraphIndex g;
+        (void)g.build(ds.base.data.data(), ds.base.count, ds.base.dim, hc);
+        if (expect_fs) {
+            check_true(g.has_inline_fastscan() && g.fastscan_bytes() > 0,
+                       (std::string(label) + ": expected non-zero fastscan_bytes()").c_str());
+        } else {
+            check_true(!g.has_inline_fastscan() && g.fastscan_bytes() == 0,
+                       (std::string(label) + ": expected zero fastscan_bytes()").c_str());
+        }
+
+        g.save_index(path);
+        HubGraphIndex loaded;
+        loaded.load_index(path, false);
+        check_true(loaded.loaded_format_version() == kFormatVersionV600,
+                   (std::string(label) + ": expected BSTRv600 on reload").c_str());
+        check_true(loaded.has_inline_fastscan() == expect_fs && loaded.fastscan_bytes() == g.fastscan_bytes(),
+                   (std::string(label) + ": reload fastscan_bytes mismatch").c_str());
+
+        GraphSearchConfig gc;
+        gc.k = 10; gc.ef_min = 32; gc.ef_max = 64; gc.patience = 16;
+        gc.adaptive_ef = false; gc.rerank_k = 24; gc.rerank_mode = RerankMode::Fp32;
+        gc.fastscan_mode = mode; gc.threads = 4;
+        std::vector<Candidate> r0, r1;
+        const auto m0 = g.search_batch(ds.queries, gc, r0, nullptr, ds.base.data.data());
+        const auto m1 = loaded.search_batch(ds.queries, gc, r1, nullptr, ds.base.data.data());
+        check_true(m0.checksum == m1.checksum, (std::string(label) + ": save/load checksum mismatch").c_str());
+        std::remove(path);
+        return g.fastscan_bytes();
+    };
+
+    const size_t b_128_auto = run_case(ds128, FastScanMode::Auto, false, "/tmp/bs_t41_128_auto.bstr", "D=128 Auto");
+    const size_t b_128_on   = run_case(ds128, FastScanMode::On,   true,  "/tmp/bs_t41_128_on.bstr",   "D=128 On");
+    const size_t b_384_auto = run_case(ds384, FastScanMode::Auto, true,  "/tmp/bs_t41_384_auto.bstr", "D=384 Auto");
+    const size_t b_384_off  = run_case(ds384, FastScanMode::Off,  false, "/tmp/bs_t41_384_off.bstr",  "D=384 Off");
+
+    std::cout << "  D=128: auto=" << b_128_auto << " B, on=" << b_128_on << " B"
+              << " | D=384: auto=" << b_384_auto << " B, off=" << b_384_off << " B\n";
+    std::cout << "  PASS (zero-bloat fastscan=auto policy & BSTRv600 round-trip verified)\n";
+}
+
+static void test_high_d_960_fastscan_prefetch_determinism() {
+    std::cout << "[TEST 42] High-D D=960 FastScan-32 + MAD-ANNS 2-stage prefetch (1T==8T==rev, recall eq)...\n";
+    SyntheticConfig sc;
+    sc.num_base = 1024;
+    sc.num_queries = 48;
+    sc.dim = 960;
+    sc.num_clusters = 16;
+    sc.cluster_spread = 1.0f;
+    sc.intra_std = 0.65f;
+    sc.anisotropy_ratio = 5.0f;
+    sc.seed = 42421U;
+    const auto ds = generate_clustered_anisotropic(sc);
+    const auto gt = compute_exact_gt(ds.base, ds.queries, 10);
+
+    HubGraphConfig hc;
+    hc.R = 32; hc.L_build = 80; hc.builder = BuilderKind::PiPNN;
+    hc.build_nested8 = true; hc.build_threads = 4;
+    hc.fastscan_mode = FastScanMode::Auto;
+    HubGraphIndex g;
+    (void)g.build(ds.base.data.data(), ds.base.count, sc.dim, hc);
+    check_true(g.has_inline_fastscan() && g.fastscan_bytes() > 0,
+               "Expected inline FastScan-32 to be enabled automatically at D=960");
+
+    GraphSearchConfig gc;
+    gc.k = 10; gc.ef_min = 64; gc.ef_max = 128; gc.patience = 24;
+    gc.adaptive_ef = false; gc.rerank_k = 32; gc.rerank_mode = RerankMode::Fp32;
+    gc.prefilter = PrefilterMode::Auto;
+    gc.fastscan_mode = FastScanMode::Auto;
+
+    std::vector<Candidate> r1, r8, rrev, roff;
+    gc.threads = 1;
+    const auto m1 = g.search_batch(ds.queries, gc, r1, &gt, ds.base.data.data());
+    gc.threads = 8;
+    const auto m8 = g.search_batch(ds.queries, gc, r8, &gt, ds.base.data.data());
+
+    VectorSetF32 rev_q;
+    rev_q.count = ds.queries.count;
+    rev_q.dim = ds.queries.dim;
+    rev_q.data.resize(ds.queries.data.size());
+    for (size_t i = 0; i < rev_q.count; ++i) {
+        const size_t src_i = rev_q.count - 1U - i;
+        std::memcpy(rev_q.data.data() + i * rev_q.dim,
+                    ds.queries.data.data() + src_i * rev_q.dim,
+                    rev_q.dim * sizeof(float));
+    }
+    (void)g.search_batch(rev_q, gc, rrev, nullptr, ds.base.data.data());
+    bool rev_ok = true;
+    for (size_t i = 0; i < rev_q.count; ++i) {
+        const size_t src_i = rev_q.count - 1U - i;
+        for (size_t j = 0; j < gc.k; ++j) {
+            const auto& a = r1[src_i * gc.k + j];
+            const auto& b = rrev[i * gc.k + j];
+            if (a.id != b.id || std::memcmp(&a.dist, &b.dist, sizeof(float)) != 0) {
+                rev_ok = false;
+            }
+        }
+    }
+    check_true(m1.checksum == m8.checksum, "D=960 FastScan-32 Auto 1T != 8T");
+    check_true(rev_ok, "D=960 FastScan-32 Auto reversed query order mismatch");
+
+    gc.fastscan_mode = FastScanMode::Off;
+    gc.threads = 8;
+    const auto moff = g.search_batch(ds.queries, gc, roff, &gt, ds.base.data.data());
+    const double diff = std::fabs(m8.recall_at_k - moff.recall_at_k);
+    check_true(diff <= 0.01, "D=960 FastScan-32 Auto recall diverged > 0.01 vs Off");
+
+    // Also confirm Nested8 Stage-2 prefetch path is deterministic on D=960.
+    gc.fastscan_mode = FastScanMode::Auto;
+    gc.rerank_mode = RerankMode::Nested8;
+    gc.threads = 1;
+    std::vector<Candidate> rn1, rn8;
+    const auto mn1 = g.search_batch(ds.queries, gc, rn1, &gt, nullptr);
+    gc.threads = 8;
+    const auto mn8 = g.search_batch(ds.queries, gc, rn8, &gt, nullptr);
+    check_true(mn1.checksum == mn8.checksum, "D=960 Nested8 prefetch 1T != 8T");
+
+    std::cout << "  D=960 FS32=Auto: bytes=" << g.fastscan_bytes()
+              << "  R@10=" << std::fixed << std::setprecision(4) << m8.recall_at_k
+              << "  QPS(8T)=" << std::setprecision(1) << m8.qps
+              << " | Off: R@10=" << std::setprecision(4) << moff.recall_at_k
+              << "  QPS(8T)=" << std::setprecision(1) << moff.qps
+              << " | N8 R@10=" << std::setprecision(4) << mn8.recall_at_k
+              << "  1T==8T==rev=PASS\n";
+    std::cout << "  PASS (high-D D=960 FastScan-32 + 2-stage prefetch verified)\n";
+}
+
 int main() {
-    std::cout << "=== BitStrata v5.0 (v2.0.0) Verification Suite ===\n";
+    std::cout << "=== BitStrata v6.1 (v3.0.0) Verification Suite ===\n";
     test_fht_kac_orthogonality();
     test_kernel_bit_exactness();
     test_ex3_packing_and_msb_consistency();
@@ -2373,11 +3150,21 @@ int main() {
     test_bstrv500_mmap_and_legacy_compat();
     test_c_api_v5_hostile_and_roundtrip();
     test_static_l2_hotloop_sanity();
+    test_fastscan32_bit_exactness();
+    test_fastscan32_graph_determinism_and_qps();
+    test_pdx_vertical_pruning();
+    test_multivector_colbert_maxsim();
+    test_bstrv600_persistence_and_compat();
+    test_c_api_bs_add_mips_spike_and_guards();
+    test_mmap_dynamic_lifecycle_to_empty();
+    test_odd_dims_x_metrics_v6();
+    test_zero_bloat_fastscan_auto();
+    test_high_d_960_fastscan_prefetch_determinism();
 
     if (g_failures > 0) {
         std::cerr << "\nFAILED with " << g_failures << " failure(s).\n";
         return 1;
     }
-    std::cout << "\nALL 32 VERIFICATION SUITES PASSED (0 failures).\n";
+    std::cout << "\nALL 42 VERIFICATION SUITES PASSED (0 failures).\n";
     return 0;
 }

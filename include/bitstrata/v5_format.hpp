@@ -192,17 +192,24 @@ enum V5SectionId : uint32_t {
     kSecHubWords         = 22,
     kSecTombstones       = 23,
     kSecRawFp32          = 24,
+    kSecFastScanOffsets  = 25,
+    kSecFastScanBlocks   = 26,
+    kSecDocOffsets       = 27,
 };
 
 enum V5Flags : uint32_t {
-    kV5FlagNested8     = 1U << 0,
-    kV5FlagTurboSlice  = 1U << 1,
-    kV5FlagHasDeletes  = 1U << 2,
-    kV5FlagFastScan    = 1U << 3,
-    kV5FlagEx3         = 1U << 4,
-    kV5FlagReordered   = 1U << 5,
-    kV5FlagHasRawFp32  = 1U << 6,
+    kV5FlagNested8         = 1U << 0,
+    kV5FlagTurboSlice      = 1U << 1,
+    kV5FlagHasDeletes      = 1U << 2,
+    kV5FlagFastScan        = 1U << 3,
+    kV5FlagEx3             = 1U << 4,
+    kV5FlagReordered       = 1U << 5,
+    kV5FlagHasRawFp32      = 1U << 6,
+    kV6FlagInlineFastScan  = 1U << 7,
+    kV6FlagDocOffsets      = 1U << 8,
 };
+
+inline constexpr uint16_t kFormatVersionV600 = 60U;
 
 struct alignas(8) FileHeaderV500 {
     char magic[8]{};

@@ -17,6 +17,16 @@
 #include <immintrin.h>
 #endif
 
+#if defined(__aarch64__) && !defined(BITSTRATA_FORCE_SCALAR)
+#include <arm_neon.h>
+#if defined(__linux__) && defined(__ARM_FEATURE_DOTPROD)
+#define BITSTRATA_HAS_NEON_DOTPROD 1
+#elif defined(__ARM_FEATURE_DOTPROD)
+#define BITSTRATA_HAS_NEON_DOTPROD 1
+#endif
+#define BITSTRATA_HAS_NEON 1
+#endif
+
 namespace bitstrata {
 
 enum class RuntimeSimdLevel : uint8_t {
@@ -24,6 +34,8 @@ enum class RuntimeSimdLevel : uint8_t {
     Avx2Fma = 1,
     Avx512Vpopcnt = 2,
     Avx512Vnni = 3,
+    Neon = 4,
+    NeonDotProd = 5,
 };
 
 inline RuntimeSimdLevel detect_runtime_simd() noexcept {
@@ -61,6 +73,10 @@ inline RuntimeSimdLevel detect_runtime_simd() noexcept {
     return RuntimeSimdLevel::Avx512Vpopcnt;
 #elif defined(__AVX2__)
     return RuntimeSimdLevel::Avx2Fma;
+#elif defined(BITSTRATA_HAS_NEON_DOTPROD)
+    return RuntimeSimdLevel::NeonDotProd;
+#elif defined(BITSTRATA_HAS_NEON)
+    return RuntimeSimdLevel::Neon;
 #else
     return RuntimeSimdLevel::Scalar;
 #endif
@@ -71,6 +87,8 @@ inline const char* active_simd_name() noexcept {
         case RuntimeSimdLevel::Avx512Vnni: return "avx512_vnni";
         case RuntimeSimdLevel::Avx512Vpopcnt: return "avx512_vpopcnt";
         case RuntimeSimdLevel::Avx2Fma: return "avx2_fma";
+        case RuntimeSimdLevel::NeonDotProd: return "neon_dotprod";
+        case RuntimeSimdLevel::Neon: return "neon";
         case RuntimeSimdLevel::Scalar: return "scalar";
     }
     return "scalar";
@@ -180,6 +198,14 @@ inline float dot_f32_simd(const float* a, const float* b, size_t dim) noexcept {
     const __m128 sums = _mm_add_ps(s128, shuf);
     const __m128 shuf2 = _mm_movehl_ps(sums, sums);
     float sum = _mm_cvtss_f32(_mm_add_ss(sums, shuf2));
+#elif defined(BITSTRATA_HAS_NEON)
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    for (; i + 8 <= dim; i += 8) {
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a + i), vld1q_f32(b + i));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(a + i + 4), vld1q_f32(b + i + 4));
+    }
+    float sum = vaddvq_f32(vaddq_f32(acc0, acc1));
 #else
     float sum = 0.0f;
 #endif
@@ -435,6 +461,44 @@ inline void scan_block32_avx512_vpopcnt(const uint64_t* code_words, size_t num_w
         out_s_int[j + 2] = s2;
         out_s_int[j + 3] = s3;
     }
+#elif defined(BITSTRATA_HAS_NEON)
+    for (size_t j = 0; j < 32; j += 4) {
+        const uint64_t* v0 = code_words + (j + 0) * num_words;
+        const uint64_t* v1 = code_words + (j + 1) * num_words;
+        const uint64_t* v2 = code_words + (j + 2) * num_words;
+        const uint64_t* v3 = code_words + (j + 3) * num_words;
+        int32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+        for (uint32_t b = 0; b < b_q; ++b) {
+            const uint64_t* qp = q_planes + static_cast<size_t>(b) * num_words;
+            uint32x4_t a0 = vdupq_n_u32(0), a1 = vdupq_n_u32(0);
+            uint32x4_t a2 = vdupq_n_u32(0), a3 = vdupq_n_u32(0);
+            size_t w = 0;
+            for (; w + 2 <= num_words; w += 2) {
+                const uint8x16_t qv = vreinterpretq_u8_u64(vld1q_u64(qp + w));
+                a0 = vpadalq_u16(a0, vpaddlq_u8(vcntq_u8(vandq_u8(vreinterpretq_u8_u64(vld1q_u64(v0 + w)), qv))));
+                a1 = vpadalq_u16(a1, vpaddlq_u8(vcntq_u8(vandq_u8(vreinterpretq_u8_u64(vld1q_u64(v1 + w)), qv))));
+                a2 = vpadalq_u16(a2, vpaddlq_u8(vcntq_u8(vandq_u8(vreinterpretq_u8_u64(vld1q_u64(v2 + w)), qv))));
+                a3 = vpadalq_u16(a3, vpaddlq_u8(vcntq_u8(vandq_u8(vreinterpretq_u8_u64(vld1q_u64(v3 + w)), qv))));
+            }
+            uint64_t c0 = vaddvq_u32(a0), c1 = vaddvq_u32(a1);
+            uint64_t c2 = vaddvq_u32(a2), c3 = vaddvq_u32(a3);
+            for (; w < num_words; ++w) {
+                const uint64_t qw = qp[w];
+                c0 += static_cast<uint64_t>(__builtin_popcountll(v0[w] & qw));
+                c1 += static_cast<uint64_t>(__builtin_popcountll(v1[w] & qw));
+                c2 += static_cast<uint64_t>(__builtin_popcountll(v2[w] & qw));
+                c3 += static_cast<uint64_t>(__builtin_popcountll(v3[w] & qw));
+            }
+            s0 += static_cast<int32_t>(c0 << b);
+            s1 += static_cast<int32_t>(c1 << b);
+            s2 += static_cast<int32_t>(c2 << b);
+            s3 += static_cast<int32_t>(c3 << b);
+        }
+        out_s_int[j + 0] = s0;
+        out_s_int[j + 1] = s1;
+        out_s_int[j + 2] = s2;
+        out_s_int[j + 3] = s3;
+    }
 #else
     for (size_t j = 0; j < 32; j += 4) {
         const uint64_t* v0 = code_words + (j + 0) * num_words;
@@ -587,6 +651,36 @@ inline void scan_block32_zen4_split256(const uint8_t* packed_nibbles, size_t num
             out_s_int[2 * i + 1] += static_cast<int32_t>(odd_arr[i]);
             out_s_int[16 + 2 * i] += static_cast<int32_t>(even_arr[8 + i]);
             out_s_int[16 + 2 * i + 1] += static_cast<int32_t>(odd_arr[8 + i]);
+        }
+    }
+#elif defined(BITSTRATA_HAS_NEON)
+    std::memset(out_s_int, 0, 32 * sizeof(int32_t));
+    const uint8x16_t mask_lo = vdupq_n_u8(0x0F);
+    constexpr size_t kChunkGroups = 64;
+    for (size_t g_start = 0; g_start < num_groups4; g_start += kChunkGroups) {
+        const size_t g_end = std::min(g_start + kChunkGroups, num_groups4);
+        uint16x8_t acc_lo0 = vdupq_n_u16(0), acc_lo1 = vdupq_n_u16(0);
+        uint16x8_t acc_hi0 = vdupq_n_u16(0), acc_hi1 = vdupq_n_u16(0);
+        for (size_t g = g_start; g < g_end; ++g) {
+            const uint8x16_t raw = vld1q_u8(packed_nibbles + g * 16U);
+            const uint8x16_t lut_v = vld1q_u8(lut + g * 16U);
+            const uint8x16_t v_lo = vqtbl1q_u8(lut_v, vandq_u8(raw, mask_lo));
+            const uint8x16_t v_hi = vqtbl1q_u8(lut_v, vshrq_n_u8(raw, 4));
+            acc_lo0 = vaddw_u8(acc_lo0, vget_low_u8(v_lo));
+            acc_lo1 = vaddw_high_u8(acc_lo1, v_lo);
+            acc_hi0 = vaddw_u8(acc_hi0, vget_low_u8(v_hi));
+            acc_hi1 = vaddw_high_u8(acc_hi1, v_hi);
+        }
+        uint16_t lo0[8], lo1[8], hi0[8], hi1[8];
+        vst1q_u16(lo0, acc_lo0);
+        vst1q_u16(lo1, acc_lo1);
+        vst1q_u16(hi0, acc_hi0);
+        vst1q_u16(hi1, acc_hi1);
+        for (size_t i = 0; i < 8U; ++i) {
+            out_s_int[i] += static_cast<int32_t>(lo0[i]);
+            out_s_int[8 + i] += static_cast<int32_t>(lo1[i]);
+            out_s_int[16 + i] += static_cast<int32_t>(hi0[i]);
+            out_s_int[24 + i] += static_cast<int32_t>(hi1[i]);
         }
     }
 #else
@@ -852,6 +946,42 @@ inline int32_t dot_u4_q_i8_range_simd(const uint8_t* u4_nibbles, const int8_t* q
     const __m128i s64 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, _MM_SHUFFLE(1, 0, 3, 2)));
     const __m128i s32 = _mm_add_epi32(s64, _mm_shuffle_epi32(s64, _MM_SHUFFLE(0, 1, 0, 1)));
     return _mm_cvtsi128_si32(s32);
+#elif defined(BITSTRATA_HAS_NEON_DOTPROD)
+    const uint8x16_t mask_lo = vdupq_n_u8(0x0F);
+    int32x4_t acc0 = vdupq_n_s32(0);
+    int32x4_t acc1 = vdupq_n_s32(0);
+    for (size_t k = start_chunk; k < end_chunk; ++k) {
+        const uint8_t* nib = u4_nibbles + k * 32;
+        const int8_t* q_lo = q_i8 + k * 64;
+        const int8_t* q_hi = q_lo + 32;
+        const uint8x16_t r0 = vld1q_u8(nib);
+        const uint8x16_t r1 = vld1q_u8(nib + 16);
+        acc0 = vdotq_s32(acc0, vreinterpretq_s8_u8(vandq_u8(r0, mask_lo)), vld1q_s8(q_lo));
+        acc1 = vdotq_s32(acc1, vreinterpretq_s8_u8(vandq_u8(r1, mask_lo)), vld1q_s8(q_lo + 16));
+        acc0 = vdotq_s32(acc0, vreinterpretq_s8_u8(vshrq_n_u8(r0, 4)), vld1q_s8(q_hi));
+        acc1 = vdotq_s32(acc1, vreinterpretq_s8_u8(vshrq_n_u8(r1, 4)), vld1q_s8(q_hi + 16));
+    }
+    return vaddvq_s32(vaddq_s32(acc0, acc1));
+#elif defined(BITSTRATA_HAS_NEON)
+    const uint8x16_t mask_lo = vdupq_n_u8(0x0F);
+    int32x4_t acc = vdupq_n_s32(0);
+    for (size_t k = start_chunk; k < end_chunk; ++k) {
+        const uint8_t* nib = u4_nibbles + k * 32;
+        const int8_t* q_lo = q_i8 + k * 64;
+        const int8_t* q_hi = q_lo + 32;
+        for (size_t half = 0; half < 2; ++half) {
+            const uint8x16_t r = vld1q_u8(nib + half * 16);
+            const int8x16_t u_lo = vreinterpretq_s8_u8(vandq_u8(r, mask_lo));
+            const int8x16_t u_hi = vreinterpretq_s8_u8(vshrq_n_u8(r, 4));
+            const int8x16_t ql = vld1q_s8(q_lo + half * 16);
+            const int8x16_t qh = vld1q_s8(q_hi + half * 16);
+            acc = vpadalq_s16(acc, vmull_s8(vget_low_s8(u_lo), vget_low_s8(ql)));
+            acc = vpadalq_s16(acc, vmull_high_s8(u_lo, ql));
+            acc = vpadalq_s16(acc, vmull_s8(vget_low_s8(u_hi), vget_low_s8(qh)));
+            acc = vpadalq_s16(acc, vmull_high_s8(u_hi, qh));
+        }
+    }
+    return vaddvq_s32(acc);
 #else
     return dot_u4_q_i8_range_scalar(u4_nibbles, q_i8, start_chunk, end_chunk);
 #endif

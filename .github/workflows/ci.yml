@@ -21,23 +21,38 @@ jobs:
       - name: Install NumPy
         run: pip install --upgrade pip numpy
 
-      - name: Portable AVX2+FMA+POPCNT (32/32)
+      - name: Portable AVX2+FMA+POPCNT (42/42)
         run: |
           make clean && make portable && make test
 
-      - name: Pure Scalar Fallback (32/32)
+      - name: Pure Scalar Fallback (42/42)
         run: |
           make clean && make scalar && make test
 
-      - name: ASan + UBSan (32/32, 0 errors, 0 leaks)
+      - name: ASan + UBSan (42/42, 0 errors, 0 leaks)
         run: |
           make clean && make asan
 
-      - name: TSan (32/32, 0 data races)
+      - name: TSan (42/42, 0 data races)
         run: |
           make clean && make tsan
 
       - name: Universal Runtime-Dispatch Shared Library + Python API
         run: |
           make clean && make shared-portable
+          python3 -m py_compile python/bitstrata/__init__.py tests/test_python_api.py benchmarks/vibe_bitstrata.py
           python3 tests/test_python_api.py
+
+  macos-arm64-neon:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Build & Test Native Apple Silicon ARM64 NEON (42/42)
+        run: |
+          mkdir -p build
+          clang++ -std=c++20 -O3 -DNDEBUG -Wall -Wextra -Wpedantic -Wshadow -Werror -Iinclude -pthread \
+            tests/test_bitstrata.cpp src/bitstrata_c_api.cpp -o build/test_bitstrata
+          ./build/test_bitstrata
+

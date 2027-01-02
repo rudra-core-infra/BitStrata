@@ -1,4 +1,4 @@
-"""Zero-binding-dependency ctypes + NumPy interface for BitStrata v5.0 (v2.0.0)."""
+"""Zero-binding-dependency ctypes + NumPy interface for BitStrata v6.1 (v3.0.0)."""
 
 from __future__ import annotations
 
@@ -6,11 +6,11 @@ import ctypes
 import math
 import os
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Optional, Sequence, Tuple, Union
 
 import numpy as np
 
-__version__ = "2.0.0"
+__version__ = "3.0.0"
 __all__ = ["Index", "active_simd", "BitStrataError", "__version__"]
 
 
@@ -74,6 +74,29 @@ def _load_lib() -> ctypes.CDLL:
         ctypes.c_int,
     ]
     lib.bs_fit.restype = ctypes.c_int
+
+    lib.bs_set_fastscan.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.bs_set_fastscan.restype = ctypes.c_int
+
+    lib.bs_set_doc_offsets.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.c_uint64,
+    ]
+    lib.bs_set_doc_offsets.restype = ctypes.c_int
+
+    lib.bs_search_multivector.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_uint64,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_float),
+    ]
+    lib.bs_search_multivector.restype = ctypes.c_int
 
     lib.bs_search.argtypes = [
         ctypes.c_void_p,
@@ -185,8 +208,23 @@ def active_simd() -> str:
     return raw.decode("utf-8") if raw else "scalar"
 
 
+def _encode_fastscan(value: Union[bool, str]) -> Tuple[Union[bool, str], int]:
+    """Encode tri-state fastscan mode for bs_set_fastscan (<0 auto, 0 off, >0 on)."""
+    if isinstance(value, bool):
+        return (value, 1 if value else 0)
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm == "auto":
+            return ("auto", -1)
+        if norm in ("1", "on", "true"):
+            return (True, 1)
+        if norm in ("0", "off", "false"):
+            return (False, 0)
+    raise ValueError(f"fastscan must be 'auto', True, or False, got {value!r}")
+
+
 class Index:
-    """High-dimensional BitStrata v5.0 (Split-Bit Extended-RaBitQ + PiPNN) index."""
+    """High-dimensional BitStrata v6.1 (TRUE APEX / Split-Bit Extended-RaBitQ + FastScan-32 + PiPNN) index."""
 
     def __init__(
         self,
@@ -197,6 +235,7 @@ class Index:
         bq: int = 4,
         slice_z: float = 2.2,
         metric: str = "l2",
+        fastscan: Union[bool, str] = "auto",
     ) -> None:
         self._lib: Optional[ctypes.CDLL] = None
         self._handle: Optional[int] = None
@@ -206,6 +245,7 @@ class Index:
         self.metric = metric
         if not math.isfinite(float(slice_z)) or float(slice_z) < 0.0:
             raise ValueError("slice_z must be finite and >= 0")
+        fs_norm, fs_code = _encode_fastscan(fastscan)
         lib = _get_lib()
         self._lib = lib
         handle = lib.bs_create_ex(
@@ -220,6 +260,13 @@ class Index:
         if not handle:
             raise BitStrataError(f"bs_create_ex failed: {_last_error(lib)}")
         self._handle = int(handle)
+        self.fastscan: Union[bool, str] = fs_norm
+        self._fastscan_code: int = fs_code
+        rc = lib.bs_set_fastscan(ctypes.c_void_p(self._handle), fs_code)
+        if rc != 0:
+            lib.bs_destroy(ctypes.c_void_p(self._handle))
+            self._handle = None
+            raise BitStrataError(f"bs_set_fastscan failed: {_last_error(lib)}")
 
     def _ptr(self) -> ctypes.c_void_p:
         if self._handle is None or self._lib is None:
@@ -360,11 +407,17 @@ class Index:
         fixed_ef: bool = True,
         threads: int = 0,
         filter_mask: Optional[np.ndarray] = None,
+        fastscan: Optional[Union[bool, str]] = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
         xq_c = self._validate_matrix(xq, "xq")
         nq = int(xq_c.shape[0])
+        # MANDATORY GUARD 3: validate nq > 0 and rerank_mode enum.
         if nq <= 0:
-            raise ValueError(f"xq must have at least 1 query row, got {nq}")
+            raise ValueError(f"xq must contain at least one query vector, got nq={nq}")
+        if rerank_mode not in ("auto", "fp32", "nested8", "none"):
+            raise ValueError(
+                f"rerank_mode must be 'auto', 'fp32', 'nested8', or 'none', got {rerank_mode!r}"
+            )
         k_i = int(k)
         ef_i = int(ef)
         rk_i = int(rerank_k)
@@ -377,8 +430,6 @@ class Index:
             raise ValueError(f"rerank_k must be >= 0, got {rk_i}")
         if t_i < 0:
             raise ValueError(f"threads must be >= 0, got {t_i}")
-        if rerank_mode not in ("auto", "fp32", "nested8", "none"):
-            raise ValueError(f"rerank_mode must be one of 'auto', 'fp32', 'nested8', 'none', got {rerank_mode!r}")
         packed_mask: Optional[np.ndarray] = None
         if filter_mask is not None:
             packed_mask = self._pack_filter_mask(filter_mask)
@@ -386,47 +437,119 @@ class Index:
         out_dists = np.empty((nq, k_i), dtype=np.float32)
         ptr = self._ptr()
         assert self._lib is not None
-        if nq == 0:
-            return out_ids, out_dists
-        if packed_mask is None:
-            rc = self._lib.bs_search(
-                ptr,
-                xq_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                ctypes.c_uint64(nq),
-                k_i,
-                ef_i,
-                rk_i,
-                rerank_mode.encode("utf-8"),
-                1 if fixed_ef else 0,
-                t_i,
-                out_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
-                out_dists.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            )
-            if rc != 0:
-                raise BitStrataError(f"bs_search failed: {_last_error(self._lib)}")
-        else:
-            if packed_mask.size == 0:
-                mask_ptr = ctypes.POINTER(ctypes.c_uint64)()
+        override_fs_code: Optional[int] = None
+        if fastscan is not None:
+            _, override_fs_code = _encode_fastscan(fastscan)
+            self._lib.bs_set_fastscan(ptr, override_fs_code)
+        try:
+            if packed_mask is None:
+                rc = self._lib.bs_search(
+                    ptr,
+                    xq_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    ctypes.c_uint64(nq),
+                    k_i,
+                    ef_i,
+                    rk_i,
+                    rerank_mode.encode("utf-8"),
+                    1 if fixed_ef else 0,
+                    t_i,
+                    out_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+                    out_dists.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                )
+                if rc != 0:
+                    raise BitStrataError(f"bs_search failed: {_last_error(self._lib)}")
             else:
-                mask_ptr = packed_mask.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64))
-            rc = self._lib.bs_search_filtered(
-                ptr,
-                xq_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                ctypes.c_uint64(nq),
-                k_i,
-                ef_i,
-                rk_i,
-                rerank_mode.encode("utf-8"),
-                1 if fixed_ef else 0,
-                t_i,
-                mask_ptr,
-                ctypes.c_uint64(packed_mask.shape[0]),
-                out_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
-                out_dists.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            )
-            if rc != 0:
-                raise BitStrataError(f"bs_search_filtered failed: {_last_error(self._lib)}")
+                if packed_mask.size == 0:
+                    mask_ptr = ctypes.POINTER(ctypes.c_uint64)()
+                else:
+                    mask_ptr = packed_mask.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64))
+                rc = self._lib.bs_search_filtered(
+                    ptr,
+                    xq_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    ctypes.c_uint64(nq),
+                    k_i,
+                    ef_i,
+                    rk_i,
+                    rerank_mode.encode("utf-8"),
+                    1 if fixed_ef else 0,
+                    t_i,
+                    mask_ptr,
+                    ctypes.c_uint64(packed_mask.shape[0]),
+                    out_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+                    out_dists.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                )
+                if rc != 0:
+                    raise BitStrataError(f"bs_search_filtered failed: {_last_error(self._lib)}")
+        finally:
+            if override_fs_code is not None:
+                self._lib.bs_set_fastscan(ptr, self._fastscan_code)
         return out_ids, out_dists
+
+    def fit_multivector(
+        self,
+        docs: Sequence[np.ndarray],
+        threads: int = 0,
+    ) -> "Index":
+        if not docs:
+            raise ValueError("docs must be a non-empty sequence of (n_tokens, dim) float32 arrays")
+        validated = []
+        offsets = [0]
+        for idx_d, d_arr in enumerate(docs):
+            arr_c = self._validate_matrix(d_arr, f"docs[{idx_d}]")
+            if arr_c.shape[0] == 0:
+                raise ValueError(f"docs[{idx_d}] must contain at least one token embedding")
+            validated.append(arr_c)
+            offsets.append(offsets[-1] + int(arr_c.shape[0]))
+        xb_all = np.ascontiguousarray(np.vstack(validated), dtype=np.float32)
+        off_arr = np.ascontiguousarray(offsets, dtype=np.uint64)
+        self.fit(xb_all, threads=threads)
+        ptr = self._ptr()
+        assert self._lib is not None
+        rc = self._lib.bs_set_doc_offsets(
+            ptr,
+            off_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
+            ctypes.c_uint64(len(docs)),
+        )
+        if rc != 0:
+            raise BitStrataError(f"bs_set_doc_offsets failed: {_last_error(self._lib)}")
+        return self
+
+    def search_multivector(
+        self,
+        q_tokens: np.ndarray,
+        k: int = 10,
+        cand_per_token: int = 32,
+        ef: int = 64,
+        threads: int = 0,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        qt_c = self._validate_matrix(q_tokens, "q_tokens")
+        n_qt = int(qt_c.shape[0])
+        if n_qt <= 0:
+            raise ValueError("q_tokens must contain at least one token vector")
+        k_i = int(k)
+        cpt_i = int(cand_per_token)
+        ef_i = int(ef)
+        t_i = int(threads)
+        if k_i <= 0 or cpt_i <= 0 or ef_i <= 0 or t_i < 0:
+            raise ValueError("k, cand_per_token, ef must be > 0 and threads >= 0")
+        out_ids = np.empty(k_i, dtype=np.uint32)
+        out_scores = np.empty(k_i, dtype=np.float32)
+        ptr = self._ptr()
+        assert self._lib is not None
+        rc = self._lib.bs_search_multivector(
+            ptr,
+            qt_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            ctypes.c_uint64(n_qt),
+            k_i,
+            cpt_i,
+            ef_i,
+            t_i,
+            out_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+            out_scores.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        )
+        if rc != 0:
+            raise BitStrataError(f"bs_search_multivector failed: {_last_error(self._lib)}")
+        return out_ids, out_scores
 
     def drop_raw(self) -> None:
         ptr = self._ptr()

@@ -28,6 +28,22 @@ static DirectCold4BitMode parse_direct_cold(const std::string& s) {
     throw std::invalid_argument("Unknown --direct-cold mode: " + s);
 }
 
+static FastScanMode parse_fastscan_mode(const std::string& s) {
+    if (s == "auto") return FastScanMode::Auto;
+    if (s == "0" || s == "off" || s == "false") return FastScanMode::Off;
+    if (s == "1" || s == "on" || s == "true") return FastScanMode::On;
+    throw std::invalid_argument("Unknown --fastscan mode: " + s + " (expected auto|1|0)");
+}
+
+static const char* fastscan_mode_name(FastScanMode m) noexcept {
+    switch (m) {
+        case FastScanMode::Auto: return "auto";
+        case FastScanMode::On:   return "1";
+        case FastScanMode::Off:  return "0";
+    }
+    return "auto";
+}
+
 static PrefilterMode parse_prefilter(const std::string& s) {
     if (s == "auto") return PrefilterMode::Auto;
     if (s == "turboslice") return PrefilterMode::TurboSlice;
@@ -133,7 +149,7 @@ static int run_shootout(size_t n_base, size_t n_queries) {
     const uint32_t thread_counts[] = {1, 8};
     const KernelKind kernels[] = {KernelKind::Scalar, KernelKind::Split256, KernelKind::Vpopcnt};
 
-    std::cout << "# BitStrata v5.0 Dual-Path SIMD Flat Shootout\n";
+    std::cout << "# BitStrata v6.0 Dual-Path SIMD Flat Shootout\n";
     std::cout << "Config: N=" << n_base << ", Q=" << n_queries << ", k=10, clipping=t*\n\n";
     print_flat_header();
 
@@ -177,12 +193,14 @@ static int run_pareto_sweep(const HubGraphIndex& graph,
     const uint32_t efs[] = {32, 48, 64, 96, 128, 192};
     const auto mem = graph.index_memory_bytes();
 
-    std::cout << "# BitStrata v5.0 Pareto Sweep (PiPNN + TurboSlice + Nested8 + Fixed Elastic)\n";
+    std::cout << "# BitStrata v6.1 Pareto Sweep (PiPNN + FastScan-32 + MAD-ANNS Prefetch + TurboSlice + Nested8 + Fixed Elastic)\n";
     std::cout << "Config: N=" << graph.num_vectors() << ", D=" << graph.dim()
               << ", metric=" << metric_name(graph.metric())
               << ", Q=" << queries.count << ", k=" << base_cfg.k
               << ", builder=" << builder_name(graph.builder_kind())
               << ", R=" << graph.degree()
+              << ", fastscan=" << fastscan_mode_name(base_cfg.fastscan_mode)
+              << " (active=" << (resolve_fastscan(base_cfg.fastscan_mode, graph.dim()) && graph.has_inline_fastscan() ? "1" : "0") << ")"
               << ", prefilter=" << prefilter_name(base_cfg.prefilter)
               << ", slice_z=" << std::fixed << std::setprecision(2) << base_cfg.slice_z
               << ", T=" << base_cfg.threads << ", hubs=" << mem.num_hubs << "\n\n";
@@ -225,7 +243,8 @@ static int run_graph_ablation(const std::string& base_path,
                               uint32_t threads,
                               float gate_gamma,
                               float slice_z,
-                              uint32_t degree) {
+                              uint32_t degree,
+                              FastScanMode fastscan_mode) {
     VectorSetF32 base;
     VectorSetF32 queries;
     GroundTruthI32 gt;
@@ -251,9 +270,11 @@ static int run_graph_ablation(const std::string& base_path,
         gt = compute_exact_gt(base, queries, 10);
     }
 
-    std::cout << "# BitStrata v5.0 Graph Ablation (PiPNN vs Vamana, Nested8 vs FP32, Elastic vs Fixed)\n";
+    std::cout << "# BitStrata v6.1 Graph Ablation (PiPNN vs Vamana, FastScan-32 Auto, MAD-ANNS Prefetch, Nested8 vs FP32)\n";
     std::cout << "Config: N=" << base.count << ", D=" << base.dim
               << ", Q=" << queries.count << ", T=" << threads
+              << ", fastscan=" << fastscan_mode_name(fastscan_mode)
+              << " (active=" << (resolve_fastscan(fastscan_mode, base.dim) ? "1" : "0") << ")"
               << ", gate_gamma=" << std::fixed << std::setprecision(2) << gate_gamma
               << ", slice_z=" << slice_z << ", patience=14, k=10, clipping=t*\n\n";
     print_graph_header();
@@ -269,6 +290,7 @@ static int run_graph_ablation(const std::string& base_path,
         hc.build_threads = threads;
         hc.builder = BuilderKind::PiPNN;
         hc.build_nested8 = true;
+        hc.fastscan_mode = fastscan_mode;
         HubGraphIndex g;
         (void)g.build(base.data.data(), base.count, base.dim, hc);
         const auto mem = g.index_memory_bytes();
@@ -278,6 +300,7 @@ static int run_graph_ablation(const std::string& base_path,
         gc.ef_min = 32; gc.ef_max = 128; gc.patience = 14;
         gc.gate_gamma = gate_gamma; gc.slice_z = slice_z;
         gc.prefilter = PrefilterMode::Auto; gc.adaptive_ef = true;
+        gc.fastscan_mode = fastscan_mode;
         auto m = g.search_batch(queries, gc, res, &gt, nullptr);
         print_graph_summary(mem, m, "hr=0.00 pipnn elastic r0");
     }
@@ -291,6 +314,7 @@ static int run_graph_ablation(const std::string& base_path,
         hc.build_threads = threads;
         hc.builder = BuilderKind::PiPNN;
         hc.build_nested8 = true;
+        hc.fastscan_mode = fastscan_mode;
         HubGraphIndex g;
         (void)g.build(base.data.data(), base.count, base.dim, hc);
         const auto mem = g.index_memory_bytes();
@@ -300,6 +324,7 @@ static int run_graph_ablation(const std::string& base_path,
         gc.ef_min = 32; gc.ef_max = 128; gc.patience = 14;
         gc.gate_gamma = gate_gamma; gc.slice_z = slice_z;
         gc.prefilter = PrefilterMode::Auto; gc.adaptive_ef = true;
+        gc.fastscan_mode = fastscan_mode;
         auto m = g.search_batch(queries, gc, res, &gt, nullptr);
         print_graph_summary(mem, m, "hr=0.15 pipnn elastic r0");
 
@@ -327,6 +352,7 @@ static int run_graph_ablation(const std::string& base_path,
         hc.build_threads = threads;
         hc.builder = BuilderKind::Vamana;
         hc.build_nested8 = true;
+        hc.fastscan_mode = fastscan_mode;
         HubGraphIndex g;
         (void)g.build(base.data.data(), base.count, base.dim, hc);
         const auto mem = g.index_memory_bytes();
@@ -336,6 +362,7 @@ static int run_graph_ablation(const std::string& base_path,
         gc.ef_min = 32; gc.ef_max = 128; gc.patience = 14;
         gc.gate_gamma = gate_gamma; gc.slice_z = slice_z;
         gc.prefilter = PrefilterMode::Auto; gc.adaptive_ef = true;
+        gc.fastscan_mode = fastscan_mode;
         auto m = g.search_batch(queries, gc, res, &gt, nullptr);
         print_graph_summary(mem, m, "hr=0.15 vamana elastic r0");
     }
@@ -351,7 +378,7 @@ static void print_usage(const char* prog) {
               << "       [--save-index idx.bstr] [--load-index idx.bstr] [--pareto-sweep]\n"
               << "       --k 10 --bq <2|4> --kernel <scalar|split256|vpopcnt|auto> --threads <1|8>\n"
               << "       [--builder <pipnn|vamana>] [--metric <l2|cosine|ip>] [--degree <0|R>] [--polish-l 0] [--hub-ratio 0.15]\n"
-              << "       [--prefilter <auto|turboslice|plane0|none>] [--slice-z 2.2] [--direct-cold <auto|0|1>]\n"
+              << "       [--prefilter <auto|turboslice|plane0|none>] [--slice-z 2.2] [--direct-cold <auto|0|1>] [--fastscan <auto|1|0>]\n"
               << "       [--rerank-mode <auto|fp32|nested8|none>] [--rerank-k 0] [--drop-raw]\n"
               << "       [--ef-min 32] [--ef-max 128] [--fixed-ef N] [--gate-gamma 1.15] [--patience 14]\n";
 }
@@ -452,6 +479,10 @@ int main(int argc, char** argv) {
             graph_cfg.patience = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         } else if (arg == "--direct-cold" && i + 1 < argc) {
             graph_cfg.direct_cold = parse_direct_cold(argv[++i]);
+        } else if (arg == "--fastscan" && i + 1 < argc) {
+            const FastScanMode fm = parse_fastscan_mode(argv[++i]);
+            build_cfg.fastscan_mode = fm;
+            graph_cfg.fastscan_mode = fm;
         } else if (arg == "--rerank-k" && i + 1 < argc) {
             graph_cfg.rerank_k = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         } else if (arg == "--legacy-det") {
@@ -473,7 +504,7 @@ int main(int argc, char** argv) {
     if (graph_ablation) {
         return run_graph_ablation(base_path, query_path, gt_path, n_base, n_queries, syn_dim,
                                   graph_cfg.threads, graph_cfg.gate_gamma, graph_cfg.slice_z,
-                                  build_cfg.R);
+                                  build_cfg.R, graph_cfg.fastscan_mode);
     }
 
     if (pareto_sweep && mode == "graph" && !load_index_path.empty()) {
@@ -606,5 +637,26 @@ int main(int argc, char** argv) {
               << "  false_prune%=" << m.false_prune_rate_pct
               << "  VmHWM_MiB=" << m.vm_hwm_mib
               << "  checksum=0x" << std::hex << m.checksum << std::dec << "\n";
+    if (idx.d_pad() >= 128 && base.count >= 64) {
+        PdxIndex pdx;
+        pdx.build_with_codec(base.data.data(), base.count, base.dim, idx);
+        const size_t d_pad = idx.d_pad();
+        std::vector<float> q_rot(d_pad);
+        std::vector<uint8_t> q_u(d_pad);
+        std::vector<int8_t> q_i8(d_pad);
+        std::vector<Candidate> topk(flat_cfg.k);
+        uint64_t eval_d = 0, tot_d = 0;
+        for (size_t qi = 0; qi < queries.count; ++qi) {
+            const QueryQuantized qq = idx.prepare_query_i8(
+                queries.row(qi), qi, 4U, false, q_rot.data(), q_u.data(), q_i8.data(), 0);
+            const auto pst = pdx.scan_progressive(
+                q_rot.data(), q_i8.data(), qq.q_scale, qq.norm_q,
+                flat_cfg.k, 2.9f, nullptr, 0, topk.data());
+            eval_d += pst.dims_evaluated;
+            tot_d += pst.dims_total;
+        }
+        const double prune_pct = (tot_d > 0) ? (100.0 * (1.0 - static_cast<double>(eval_d) / static_cast<double>(tot_d))) : 0.0;
+        std::cout << "pdx_dim_prune%=" << std::fixed << std::setprecision(1) << prune_pct << "\n";
+    }
     return 0;
 }

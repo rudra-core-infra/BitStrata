@@ -20,7 +20,9 @@
 #include "aligned_alloc.hpp"
 #include "compressed_csr.hpp"
 #include "dataset_io.hpp"
+#include "fastscan32.hpp"
 #include "l1_visited.hpp"
+#include "pdx_scanner.hpp"
 #include "progressive_scanner.hpp"
 #include "rabitq_codec.hpp"
 #include "simd_kernels.hpp"
@@ -132,6 +134,16 @@ inline float l2_sq_f32_simd(const float* a, const float* b, size_t dim) noexcept
     const __m128 sums = _mm_add_ps(s128, shuf);
     const __m128 shuf2 = _mm_movehl_ps(sums, sums);
     float sum = _mm_cvtss_f32(_mm_add_ss(sums, shuf2));
+#elif defined(BITSTRATA_HAS_NEON)
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    for (; i + 8 <= dim; i += 8) {
+        const float32x4_t d0 = vsubq_f32(vld1q_f32(a + i), vld1q_f32(b + i));
+        const float32x4_t d1 = vsubq_f32(vld1q_f32(a + i + 4), vld1q_f32(b + i + 4));
+        acc0 = vfmaq_f32(acc0, d0, d0);
+        acc1 = vfmaq_f32(acc1, d1, d1);
+    }
+    float sum = vaddvq_f32(vaddq_f32(acc0, acc1));
 #else
     float sum = 0.0f;
 #endif
@@ -225,6 +237,28 @@ struct LegacyHubGraphConfigV40 {
     uint32_t polish_l = 0;
 };
 
+enum class FastScanMode : uint8_t {
+    Auto = 0,
+    On = 1,
+    Off = 2,
+};
+
+inline bool resolve_fastscan(FastScanMode mode, size_t orig_dim) noexcept {
+    if (mode == FastScanMode::On) return true;
+    if (mode == FastScanMode::Off) return false;
+    return orig_dim >= 256U;
+}
+
+inline void prefetch_t0(const void* ptr) noexcept {
+#if defined(__SSE__) || defined(__x86_64__)
+    _mm_prefetch(reinterpret_cast<const char*>(ptr), _MM_HINT_T0);
+#elif defined(__aarch64__)
+    __builtin_prefetch(ptr, 0, 3);
+#else
+    (void)ptr;
+#endif
+}
+
 struct HubGraphConfig {
     uint32_t R = 0;  // 0 = auto (32 for D_pad <= 256, 48 for D_pad >= 512)
     uint32_t L_build = 100;
@@ -242,6 +276,7 @@ struct HubGraphConfig {
     uint32_t polish_l = 0;
     Metric metric = Metric::L2;
     bool enable_reordering = true;
+    FastScanMode fastscan_mode = FastScanMode::Auto;
 };
 
 struct HubIndexMemory {
@@ -288,6 +323,7 @@ struct GraphSearchConfig {
     float eps_data = 1.9f;
     float eps_query = 2.5f;
     bool reverse_order = false;
+    FastScanMode fastscan_mode = FastScanMode::Auto;
 };
 
 // Cache-line aligned & padded per-query stats (zero false sharing on 8T runs).
@@ -385,6 +421,7 @@ struct alignas(64) GraphQueryWorkspace {
 
 class HubGraphIndex {
 public:
+    static constexpr char kMagicV600[8] = {'B', 'S', 'T', 'R', 'v', '6', '0', '0'};
     static constexpr char kMagicV500[8] = {'B', 'S', 'T', 'R', 'v', '5', '0', '0'};
     static constexpr char kMagicV400[8] = {'B', 'S', 'T', 'R', 'v', '4', '0', '0'};
     static constexpr char kMagicV310[8] = {'B', 'S', 'T', 'R', 'v', '3', '1', '0'};
@@ -826,6 +863,10 @@ public:
             deleted_bitset_.reset();
             delta_nodes_.clear();
             extra_adj_.clear();
+            fastscan_offsets_.reset();
+            fastscan_blocks_.reset();
+            fastscan_block_stride_ = 0;
+            doc_offsets_.reset();
             has_deletes_ = false;
             has_dynamic_ = false;
             num_vectors_ = 0;
@@ -1036,9 +1077,18 @@ public:
     }
 
     // ========================================================================
-    // Pillar 5: 64-Byte Aligned BSTRv500 Persistence + Zero-Copy mmap
+    // Pillar 5 / v6.0: 64-Byte Aligned BSTRv600 Persistence + Zero-Copy mmap
     // ========================================================================
     void save_index(const std::string& path, const float* optional_raw_fp32 = nullptr) const {
+        save_index_v5_or_v6(path, optional_raw_fp32, true);
+    }
+
+    void save_index_legacy_v500(const std::string& path, const float* optional_raw_fp32 = nullptr) const {
+        save_index_v5_or_v6(path, optional_raw_fp32, false);
+    }
+
+    void save_index_v5_or_v6(const std::string& path, const float* optional_raw_fp32,
+                             bool write_v600) const {
         if (has_dynamic_) {
             throw std::runtime_error(
                 "Call compact() before save_index() when dynamic add() vectors are pending");
@@ -1101,6 +1151,13 @@ public:
             const uint64_t raw_cnt = static_cast<uint64_t>(next_ext_id_) * static_cast<uint64_t>(orig_dim_);
             push_sec(kSecRawFp32, raw_cnt, raw_cnt * sizeof(float), optional_raw_fp32);
         }
+        if (write_v600 && has_inline_fastscan()) {
+            push_sec(kSecFastScanOffsets, fastscan_offsets_.size(), fastscan_offsets_.size_bytes(), fastscan_offsets_.data());
+            push_sec(kSecFastScanBlocks, fastscan_blocks_.size(), fastscan_blocks_.size_bytes(), fastscan_blocks_.data());
+        }
+        if (write_v600 && has_doc_offsets()) {
+            push_sec(kSecDocOffsets, doc_offsets_.size(), doc_offsets_.size_bytes(), doc_offsets_.data());
+        }
 
         uint32_t flags = 0U;
         if (codec_.has_nested8()) flags |= kV5FlagNested8;
@@ -1110,11 +1167,18 @@ public:
         if (!codec_.plane1_ex3_buf().empty()) flags |= kV5FlagEx3;
         if (reordered_) flags |= kV5FlagReordered;
         if (optional_raw_fp32 != nullptr && num_vectors_ > 0) flags |= kV5FlagHasRawFp32;
+        if (write_v600 && has_inline_fastscan()) flags |= kV6FlagInlineFastScan;
+        if (write_v600 && has_doc_offsets()) flags |= kV6FlagDocOffsets;
 
         FileHeaderV500 hdr{};
-        std::memcpy(hdr.magic, kMagicV500, sizeof(kMagicV500));
-        hdr.version = kFormatVersionV500;
-        hdr.metric = static_cast<uint32_t>(metric_);
+        if (write_v600) {
+            std::memcpy(hdr.magic, kMagicV600, sizeof(kMagicV600));
+            hdr.version = kFormatVersionV600;
+        } else {
+            std::memcpy(hdr.magic, kMagicV500, sizeof(kMagicV500));
+            hdr.version = kFormatVersionV500;
+        }
+        hdr.metric = static_cast<uint8_t>(metric_);
         hdr.orig_dim = static_cast<uint32_t>(orig_dim_);
         hdr.internal_dim = static_cast<uint32_t>(internal_dim_);
         hdr.d_pad = static_cast<uint32_t>(codec_.d_pad());
@@ -1216,8 +1280,12 @@ public:
         }
         probe.close();
 
+        if (std::memcmp(magic, kMagicV600, sizeof(kMagicV600)) == 0) {
+            load_index_v500(path, file_size, use_mmap, true);
+            return;
+        }
         if (std::memcmp(magic, kMagicV500, sizeof(kMagicV500)) == 0) {
-            load_index_v500(path, file_size, use_mmap);
+            load_index_v500(path, file_size, use_mmap, false);
             return;
         }
 
@@ -1791,6 +1859,224 @@ public:
     bool is_mmapped() const noexcept { return mmap_region_ != nullptr && mmap_region_->is_open(); }
     bool has_deletes() const noexcept { return has_deletes_; }
     bool has_dynamic() const noexcept { return has_dynamic_; }
+    bool has_inline_fastscan() const noexcept {
+        return !fastscan_blocks_.empty() && fastscan_offsets_.size() == num_vectors_ + 1U &&
+               fastscan_block_stride_ > 0U;
+    }
+    bool has_doc_offsets() const noexcept { return doc_offsets_.size() >= 2U; }
+    size_t num_docs() const noexcept { return (doc_offsets_.size() >= 2U) ? (doc_offsets_.size() - 1U) : 0U; }
+    size_t fastscan_bytes() const noexcept {
+        return fastscan_offsets_.size_bytes() + fastscan_blocks_.size_bytes();
+    }
+
+    // Set contiguous document token boundary offsets (length num_docs + 1).
+    void set_doc_offsets(const uint64_t* offsets, size_t num_docs) {
+        if (num_docs == 0) {
+            doc_offsets_.reset();
+            return;
+        }
+        if (offsets == nullptr) {
+            throw std::invalid_argument("doc_offsets cannot be null when num_docs > 0");
+        }
+        if (offsets[0] != 0ULL) {
+            throw std::invalid_argument("doc_offsets[0] must be 0");
+        }
+        for (size_t i = 1; i <= num_docs; ++i) {
+            if (offsets[i] < offsets[i - 1]) {
+                throw std::invalid_argument("doc_offsets must be monotonically non-decreasing");
+            }
+        }
+        if (offsets[num_docs] > static_cast<uint64_t>(next_ext_id_)) {
+            throw std::invalid_argument("doc_offsets[num_docs] exceeds indexed token count");
+        }
+        AlignedBuffer<uint64_t> tmp(num_docs + 1U);
+        std::memcpy(tmp.data(), offsets, (num_docs + 1U) * sizeof(uint64_t));
+        doc_offsets_ = std::move(tmp);
+    }
+
+    // Native Multi-Vector ColBERT / ColPali Late-Interaction MaxSim Retrieval.
+    // Stage 1: parallel ANN search per query token + flat bitset doc_id dedup.
+    // Stage 2: exact FP32 (when optional_raw_fp32 != nullptr) or quantized MaxSim scoring.
+    // Returns top k_docs sorted DESCENDING by MaxSim score (tie-break ascending doc_id).
+    void search_multivector(const float* q_tokens, size_t n_q_tokens,
+                            uint32_t k_docs, uint32_t cand_per_token,
+                            uint32_t ef, uint32_t threads,
+                            uint32_t* out_doc_ids, float* out_scores,
+                            const float* optional_raw_fp32 = nullptr) const {
+        if (k_docs == 0) return;
+        for (uint32_t i = 0; i < k_docs; ++i) {
+            out_doc_ids[i] = kInvalidId;
+            out_scores[i] = -std::numeric_limits<float>::infinity();
+        }
+        const size_t n_docs = num_docs();
+        if (n_docs == 0 || n_q_tokens == 0 || num_vectors_ == 0 || q_tokens == nullptr) {
+            return;
+        }
+        const uint32_t n_threads = (threads > 0U)
+                                       ? threads
+                                       : std::min<uint32_t>(8U, std::max<uint32_t>(1U, std::thread::hardware_concurrency()));
+        const uint32_t tok_k = std::clamp<uint32_t>(
+            cand_per_token, 1U, static_cast<uint32_t>(GraphQueryWorkspace::kMaxK));
+        const uint32_t tok_ef = std::clamp<uint32_t>(
+            std::max<uint32_t>(tok_k, ef), 1U, static_cast<uint32_t>(GraphQueryWorkspace::kMaxEf));
+
+        // Stage 1: parallel per-token search.
+        GraphSearchConfig sc;
+        sc.k = tok_k;
+        sc.ef_min = tok_ef;
+        sc.ef_max = tok_ef;
+        sc.adaptive_ef = false;
+        sc.rerank_k = std::min<uint32_t>(tok_ef, static_cast<uint32_t>(GraphQueryWorkspace::kMaxK));
+        sc.rerank_mode = (optional_raw_fp32 != nullptr) ? RerankMode::Fp32 : RerankMode::Auto;
+        sc.threads = n_threads;
+        sc.b_q = 4U;
+
+        std::vector<Candidate> tok_cands(n_q_tokens * static_cast<size_t>(tok_k));
+        search_batch_raw(q_tokens, n_q_tokens, sc, tok_cands.data(), optional_raw_fp32);
+
+        // Deduplicate candidate doc_ids via flat bitset.
+        const size_t bs_words = (n_docs + 63U) / 64U;
+        std::vector<uint64_t> doc_seen(bs_words, 0ULL);
+        std::vector<uint32_t> cand_docs;
+        cand_docs.reserve(std::min<size_t>(n_docs, tok_cands.size()));
+        const uint64_t* off_ptr = doc_offsets_.data();
+        const uint64_t off_end = off_ptr[n_docs];
+
+        for (size_t i = 0; i < tok_cands.size(); ++i) {
+            const uint32_t eid = tok_cands[i].id;
+            if (eid == kInvalidId || static_cast<uint64_t>(eid) >= off_end) continue;
+            const auto it = std::upper_bound(off_ptr, off_ptr + n_docs + 1U, static_cast<uint64_t>(eid));
+            if (it == off_ptr) continue;
+            const size_t doc_id = static_cast<size_t>((it - off_ptr) - 1);
+            if (doc_id >= n_docs) continue;
+            const uint64_t bit = uint64_t{1} << (doc_id & 63U);
+            if ((doc_seen[doc_id >> 6] & bit) == 0ULL) {
+                doc_seen[doc_id >> 6] |= bit;
+                cand_docs.push_back(static_cast<uint32_t>(doc_id));
+            }
+        }
+        if (cand_docs.empty()) return;
+
+        // Stage 2: Exact FP32 or Quantized MaxSim scoring across candidate docs.
+        std::vector<std::pair<float, uint32_t>> scored(cand_docs.size());
+        if (optional_raw_fp32 != nullptr) {
+            run_parallel(n_threads, cand_docs.size() >= 16U, [&](uint32_t tid) {
+                const size_t step = (n_threads > 1U && cand_docs.size() >= 16U) ? n_threads : 1U;
+                for (size_t idx = tid; idx < cand_docs.size(); idx += step) {
+                    const uint32_t did = cand_docs[idx];
+                    const uint64_t d_beg = off_ptr[did];
+                    const uint64_t d_end = off_ptr[did + 1U];
+                    float total = 0.0f;
+                    for (size_t qi = 0; qi < n_q_tokens; ++qi) {
+                        const float* qv = q_tokens + qi * orig_dim_;
+                        float best = -std::numeric_limits<float>::infinity();
+                        for (uint64_t eid = d_beg; eid < d_end; ++eid) {
+                            const float* dv = optional_raw_fp32 + static_cast<size_t>(eid) * orig_dim_;
+                            const float s = dot_f32_simd(qv, dv, orig_dim_);
+                            if (s > best) best = s;
+                        }
+                        if (d_end > d_beg) total += best;
+                    }
+                    scored[idx] = {total, did};
+                }
+            });
+        } else {
+            // Pre-quantize all query tokens once for zero-FP32 MaxSim reranking.
+            const size_t d_pad = codec_.d_pad();
+            AlignedBuffer<float> q_rot_all(n_q_tokens * d_pad);
+            AlignedBuffer<uint8_t> q_u_all(n_q_tokens * d_pad);
+            AlignedBuffer<int8_t> q_i8_all(n_q_tokens * d_pad);
+            std::vector<QueryQuantized> qq_all(n_q_tokens);
+            std::vector<float> q_norm_sq_all(n_q_tokens, 0.0f);
+            std::vector<float> q_dot_c_all(n_q_tokens, 0.0f);
+            std::vector<float> q_int_buf(internal_dim_, 0.0f);
+            const float* centroid = codec_.centroid_buf().data();
+
+            for (size_t qi = 0; qi < n_q_tokens; ++qi) {
+                const float* qv = q_tokens + qi * orig_dim_;
+                q_norm_sq_all[qi] = compute_vec_norm_sq(qv, orig_dim_);
+                const float* q_for_c = qv;
+                if (metric_ != Metric::L2) {
+                    transform_vector_to_internal(qv, orig_dim_, metric_, mips_max_norm_,
+                                                 true, q_int_buf.data());
+                    q_for_c = q_int_buf.data();
+                }
+                qq_all[qi] = codec_.prepare_query_i8(
+                    q_for_c, static_cast<uint64_t>(qi), 4U, false,
+                    q_rot_all.data() + qi * d_pad,
+                    q_u_all.data() + qi * d_pad,
+                    q_i8_all.data() + qi * d_pad, 0);
+                q_dot_c_all[qi] = dot_f32_simd(q_for_c, centroid, internal_dim_);
+            }
+
+            run_parallel(n_threads, cand_docs.size() >= 16U, [&](uint32_t tid) {
+                const size_t step = (n_threads > 1U && cand_docs.size() >= 16U) ? n_threads : 1U;
+                for (size_t idx = tid; idx < cand_docs.size(); idx += step) {
+                    const uint32_t did = cand_docs[idx];
+                    const uint64_t d_beg = off_ptr[did];
+                    const uint64_t d_end = off_ptr[did + 1U];
+                    float total = 0.0f;
+                    for (size_t qi = 0; qi < n_q_tokens; ++qi) {
+                        const QueryQuantized& qq = qq_all[qi];
+                        const int8_t* qi8 = q_i8_all.data() + qi * d_pad;
+                        const float qns = q_norm_sq_all[qi];
+                        const float q_norm = std::sqrt(qns);
+                        float best = -std::numeric_limits<float>::infinity();
+                        for (uint64_t eid = d_beg; eid < d_end; ++eid) {
+                            if (eid >= ext_to_int_.size()) continue;
+                            const uint32_t uid = ext_to_int_[static_cast<size_t>(eid)];
+                            if (uid == kInvalidId || uid >= static_cast<uint32_t>(num_vectors_) ||
+                                is_base_deleted(uid)) {
+                                continue;
+                            }
+                            const float d2 = codec_.refine_stage2_nibbles(uid, qq, qi8);
+                            float s = 0.0f;
+                            if (metric_ == Metric::Cosine) {
+                                s = q_norm * (1.0f - 0.5f * d2);
+                            } else if (metric_ == Metric::IP) {
+                                s = 0.5f * (qns + mips_max_norm_ * mips_max_norm_ - d2);
+                            } else {
+                                // L2 fallback: reconstruct inner product from centroid + residual
+                                s = 0.5f * (qns + codec_.f_add(uid) - d2) + q_dot_c_all[qi];
+                            }
+                            if (s > best) best = s;
+                        }
+                        if (std::isfinite(best)) total += best;
+                    }
+                    scored[idx] = {total, did};
+                }
+            });
+        }
+
+        std::sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) {
+            if (a.first != b.first) return a.first > b.first;
+            return a.second < b.second;
+        });
+        const size_t out_n = std::min<size_t>(k_docs, scored.size());
+        for (size_t i = 0; i < out_n; ++i) {
+            out_scores[i] = scored[i].first;
+            out_doc_ids[i] = scored[i].second;
+        }
+    }
+
+    // Build a PDX vertical 4-dim progressive index aligned to this codec's FHT-Kac rotation.
+    void build_pdx_index(const float* raw_f32, size_t n, size_t orig_dim, PdxIndex& out_pdx) const {
+        if (n == 0 || orig_dim == 0 || raw_f32 == nullptr) {
+            out_pdx.clear();
+            return;
+        }
+        if (metric_ == Metric::L2) {
+            out_pdx.build_with_codec(raw_f32, n, orig_dim, codec_);
+        } else {
+            AlignedBuffer<float> transformed(n * internal_dim_);
+            for (size_t i = 0; i < n; ++i) {
+                transform_vector_to_internal(raw_f32 + i * orig_dim, orig_dim,
+                                             metric_, mips_max_norm_, false,
+                                             transformed.data() + i * internal_dim_);
+            }
+            out_pdx.build_with_codec(transformed.data(), n, internal_dim_, codec_);
+        }
+    }
     Metric metric() const noexcept { return metric_; }
     float mips_max_norm() const noexcept { return mips_max_norm_; }
     const float* mmapped_raw_fp32() const noexcept { return mmapped_raw_fp32_; }
@@ -1970,16 +2256,19 @@ private:
             q_for_codec, query_id, cfg.b_q, cfg.legacy_deterministic_mode,
             ws.q_rot.data(), ws.q_u.data(), ws.q_i8.data(), prefix_dims);
 
-        const KernelKind eff_kernel = resolve_kernel(cfg.kernel, d_pad);
+        const bool use_inline_fs = (!HasFilter && !HasDeletes &&
+                                    resolve_fastscan(cfg.fastscan_mode, orig_dim_) &&
+                                    has_inline_fastscan() && cfg.b_q == 4U &&
+                                    eff_prefilter != PrefilterMode::None);
         const bool hub_can_fastscan = (!hub_uses_turboslice_ && !hub_fastscan_.empty() &&
                                        hub_kernel_ == KernelKind::Split256);
         const bool hub_can_vpop = (!hub_uses_turboslice_ && !hub_words_.empty() &&
                                    hub_kernel_ == KernelKind::Vpopcnt);
 
-        if ((eff_kernel == KernelKind::Split256 && !hub_uses_turboslice_) || hub_can_fastscan) {
-            build_fastscan_lut(ws.q_u.data(), d_pad, ws.lut_fastscan.data());
+        if (use_inline_fs || (hub_can_fastscan && !use_turboslice && eff_prefilter != PrefilterMode::None)) {
+            prepare_query_fastscan32(ws.q_u.data(), d_pad, ws.lut_fastscan.data());
         }
-        if (use_plane0_cold || hub_can_vpop || (eff_prefilter == PrefilterMode::Plane0 && num_hubs_ > 0)) {
+        if (!use_inline_fs && (use_plane0_cold || hub_can_vpop || (eff_prefilter == PrefilterMode::Plane0 && num_hubs_ > 0))) {
             build_query_bitplanes(ws.q_u.data(), d_pad, cfg.b_q, ws.q_planes.data());
         }
 
@@ -2167,7 +2456,94 @@ private:
                                                : std::numeric_limits<float>::infinity();
 
             if constexpr (!HasFilter && !HasDeletes) {
-                // PURE ZERO-OVERHEAD STATIC PATH (identical to BitStrata v4.2).
+                if (use_inline_fs) {
+                    if (hub_slot_[u] >= 0) ++st.hub_hits;
+                    // MAD-ANNS Stage-1 prefetch: warm the next unexpanded beam entry's
+                    // FastScan-32 offset, block header/codes, and norm metadata.
+                    uint32_t next_pick = pick + 1U;
+                    while (next_pick < beam_len && ws.beam[next_pick].is_expanded()) {
+                        ++next_pick;
+                    }
+                    if (next_pick < beam_len) {
+                        const uint32_t next_u = ws.beam[next_pick].id();
+                        prefetch_t0(fastscan_offsets_.data() + next_u);
+                        prefetch_t0(codec_.f_add_ptr(next_u));
+                        const uint32_t next_bi = fastscan_offsets_[next_u];
+                        if (next_bi < fastscan_offsets_[next_u + 1U]) {
+                            const uint8_t* next_blk = fastscan_blocks_.data() +
+                                                      static_cast<size_t>(next_bi) * fastscan_block_stride_;
+                            prefetch_t0(next_blk);
+                            prefetch_t0(next_blk + sizeof(FastScan32Meta));
+                        }
+                    }
+
+                    const uint32_t blk_beg = fastscan_offsets_[u];
+                    const uint32_t blk_end = fastscan_offsets_[u + 1U];
+                    uint32_t surv_count = 0;
+                    for (uint32_t bi = blk_beg; bi < blk_end; ++bi) {
+                        const uint8_t* blk_ptr = fastscan_blocks_.data() + static_cast<size_t>(bi) * fastscan_block_stride_;
+                        const auto* meta = reinterpret_cast<const FastScan32Meta*>(blk_ptr);
+                        uint32_t unvis_mask = 0U;
+                        for (uint32_t lane = 0; lane < 32U; ++lane) {
+                            const uint32_t nb = meta->neighbor_ids[lane];
+                            if (nb == kInvalidId) break;
+                            if (!ws.visited.test_and_set(nb)) {
+                                unvis_mask |= (uint32_t{1} << lane);
+                            }
+                        }
+                        if (unvis_mask == 0U) continue;
+                        if (!beam_full || __builtin_popcount(unvis_mask) < 6) {
+                            uint32_t m = unvis_mask;
+                            while (m != 0U) {
+                                const uint32_t lane = static_cast<uint32_t>(__builtin_ctz(m));
+                                m &= (m - 1U);
+                                ++st.stage1_scored;
+                                if (surv_count < 64U) ws.surv_ids[surv_count++] = meta->neighbor_ids[lane];
+                            }
+                        } else {
+                            score_fastscan32_block(blk_ptr + sizeof(FastScan32Meta), num_groups4,
+                                                   ws.lut_fastscan.data(), ws.s_int);
+                            uint32_t m = unvis_mask;
+                            while (m != 0U) {
+                                const uint32_t lane = static_cast<uint32_t>(__builtin_ctz(m));
+                                m &= (m - 1U);
+                                ++st.stage1_scored;
+                                const float d2_hat = eval_stage1(meta->f_add[lane], meta->f_rescale[lane],
+                                                                 meta->popcnt_b[lane], ws.s_int[lane]);
+                                const float gate = beam_worst + gate_scale * meta->f_error_base[lane];
+                                if (d2_hat < gate && surv_count < 64U) ws.surv_ids[surv_count++] = meta->neighbor_ids[lane];
+                            }
+                        }
+                    }
+                    const uint32_t pf_init = std::min<uint32_t>(4U, surv_count);
+                    for (uint32_t s = 0; s < pf_init; ++s) prefetch_cand4(ws.surv_ids[s]);
+                    for (uint32_t s = 0; s < surv_count; ++s) {
+                        if (s + 4U < surv_count) prefetch_cand4(ws.surv_ids[s + 4U]);
+                        const uint32_t cid = ws.surv_ids[s];
+                        float d2_ex = 0.0f;
+                        if (use_turboslice) {
+                            const float cur_worst =
+                                (beam_len >= ef_cap && ef_cap > 0U && ef_cap <= GraphQueryWorkspace::kMaxEf)
+                                    ? ws.beam[ef_cap - 1U].dist
+                                    : beam_worst;
+                            const bool full_now = beam_full || (beam_len >= ef_cap);
+                            if (!codec_.refine_turboslice_nibbles(cid, qq, ws.q_i8.data(),
+                                                                  prefix_chunks, cfg.slice_z,
+                                                                  slice_std_factor, full_now,
+                                                                  cur_worst, d2_ex)) {
+                                continue;
+                            }
+                        } else {
+                            d2_ex = codec_.refine_stage2_nibbles(cid, qq, ws.q_i8.data());
+                        }
+                        ++st.stage2_refined;
+                        if (beam_len >= ef_cap && ef_cap > 0U && ef_cap <= GraphQueryWorkspace::kMaxEf) {
+                            if (d2_ex > ws.beam[ef_cap - 1U].dist) continue;
+                        }
+                        if (insert_beam(d2_ex, cid)) topk_changed = true;
+                    }
+                } else {
+                // PURE ZERO-OVERHEAD STATIC PATH (identical to BitStrata v4.2/v5.0).
                 const int32_t hslot = hub_slot_[u];
                 if (hslot >= 0) {
                     ++st.hub_hits;
@@ -2304,6 +2680,7 @@ private:
                         if (insert_beam(d2_ex, cid)) topk_changed = true;
                     }
                 }
+                }  // end !use_inline_fs
             } else {
                 // Filtered and/or tombstone-aware expansion with bounded 2-hop predicate tunneling.
                 uint32_t deg = 0;
@@ -2404,7 +2781,21 @@ private:
                 ws.topk[i].dist = std::numeric_limits<float>::infinity();
                 ws.topk[i].id = kInvalidId;
             }
+            // MAD-ANNS Stage-2 2-ahead prefetch pipeline for FP32 reranking.
+            const uint32_t pf_warm = std::min<uint32_t>(2U, rerank_n);
+            for (uint32_t w = 0; w < pf_warm; ++w) {
+                const uint64_t weid = ext_ids_[ws.beam[w].id()];
+                const float* wptr = optional_raw_fp32 + static_cast<size_t>(weid) * orig_dim_;
+                prefetch_t0(wptr);
+                if (orig_dim_ >= 32U) prefetch_t0(wptr + 16);
+            }
             for (uint32_t i = 0; i < rerank_n; ++i) {
+                if (i + 2U < rerank_n) {
+                    const uint64_t peid = ext_ids_[ws.beam[i + 2U].id()];
+                    const float* pptr = optional_raw_fp32 + static_cast<size_t>(peid) * orig_dim_;
+                    prefetch_t0(pptr);
+                    if (orig_dim_ >= 32U) prefetch_t0(pptr + 16);
+                }
                 const uint32_t cid = ws.beam[i].id();
                 const uint64_t eid = ext_ids_[cid];
                 const float* raw_vec = optional_raw_fp32 + static_cast<size_t>(eid) * orig_dim_;
@@ -2428,7 +2819,21 @@ private:
                 ws.topk[i].dist = std::numeric_limits<float>::infinity();
                 ws.topk[i].id = kInvalidId;
             }
+            // MAD-ANNS Stage-2 2-ahead prefetch pipeline for Nested8 reranking.
+            const uint32_t pf_warm = std::min<uint32_t>(2U, rerank_n);
+            for (uint32_t w = 0; w < pf_warm; ++w) {
+                const uint32_t wcid = ws.beam[w].id();
+                prefetch_t0(codec_.vec_nibbles(wcid));
+                prefetch_t0(codec_.vec_residual(wcid));
+                prefetch_t0(codec_.f_add_ptr(wcid));
+            }
             for (uint32_t i = 0; i < rerank_n; ++i) {
+                if (i + 2U < rerank_n) {
+                    const uint32_t pcid = ws.beam[i + 2U].id();
+                    prefetch_t0(codec_.vec_nibbles(pcid));
+                    prefetch_t0(codec_.vec_residual(pcid));
+                    prefetch_t0(codec_.f_add_ptr(pcid));
+                }
                 const uint32_t cid = ws.beam[i].id();
                 const float n8_d2 = codec_.refine_nested8(cid, qq, ws.q_i8.data());
                 const float out_d = internal_l2_to_metric_dist(n8_d2, metric_, q_norm_sq, mips_max_norm_);
@@ -2802,6 +3207,8 @@ private:
     }
 
     void ensure_mutable_overlay() {
+        ext_to_int_.materialize_copy();
+        deleted_bitset_.materialize_copy();
         if (extra_adj_.empty() && num_vectors_ > 0) {
             extra_adj_.resize(num_vectors_);
         }
@@ -2882,7 +3289,10 @@ private:
 
         const size_t num_words = codec_.num_words();
         const size_t num_groups4 = codec_.num_groups4();
-        if (hub_uses_turboslice_) {
+        const bool build_inline_fs = resolve_fastscan(cfg_.fastscan_mode, orig_dim_) &&
+                                     num_vectors_ > 0 && num_groups4 > 0;
+        // Skip duplicate hub Stage-1 probing tables when inline FastScan-32 covers every vertex.
+        if (hub_uses_turboslice_ || build_inline_fs) {
             hub_fastscan_.reset();
             hub_words_.reset();
         } else if (hub_kernel_ == KernelKind::Split256) {
@@ -2909,7 +3319,7 @@ private:
                 hm.f_error_base[lane] = codec_.f_error_base(nb);
                 hm.popcnt_b[lane] = codec_.popcnt_b(nb);
 
-                if (!hub_uses_turboslice_) {
+                if (!hub_uses_turboslice_ && !build_inline_fs) {
                     const uint64_t* src_w = codec_.vec_words(nb);
                     if (hub_kernel_ == KernelKind::Split256) {
                         uint8_t* blk_fs = hub_fastscan_.data() + h * num_groups4 * 16;
@@ -2937,6 +3347,53 @@ private:
             if (hub_slot_[u] < 0) cold_adj[u] = adj[u];
         }
         csr_.build(cold_adj);
+
+        // BitStrata v6.1: Zero-bloat inline FastScan-32 blocks (auto ON for D >= 256 or explicit On).
+        fastscan_offsets_.reset();
+        fastscan_blocks_.reset();
+        fastscan_block_stride_ = 0;
+        if (build_inline_fs) {
+            fastscan_block_stride_ = fastscan32_block_bytes(num_groups4);
+            fastscan_offsets_.allocate(num_vectors_ + 1U);
+            size_t total_blocks = 0;
+            for (size_t u = 0; u < num_vectors_; ++u) {
+                fastscan_offsets_[u] = static_cast<uint32_t>(total_blocks);
+                const size_t deg = std::min<size_t>(adj[u].size(), 64U);
+                total_blocks += (deg + 31U) / 32U;
+            }
+            fastscan_offsets_[num_vectors_] = static_cast<uint32_t>(total_blocks);
+            if (total_blocks > 0) {
+                fastscan_blocks_.allocate(total_blocks * fastscan_block_stride_);
+                std::memset(fastscan_blocks_.data(), 0, fastscan_blocks_.size_bytes());
+                for (size_t u = 0; u < num_vectors_; ++u) {
+                    const size_t deg = std::min<size_t>(adj[u].size(), 64U);
+                    const uint32_t blk_base = fastscan_offsets_[u];
+                    for (size_t i = 0; i < deg; ++i) {
+                        const uint32_t bi = blk_base + static_cast<uint32_t>(i / 32U);
+                        const uint32_t lane = static_cast<uint32_t>(i % 32U);
+                        const uint32_t nb = adj[u][i];
+                        uint8_t* blk_ptr = fastscan_blocks_.data() + static_cast<size_t>(bi) * fastscan_block_stride_;
+                        auto* meta = reinterpret_cast<FastScan32Meta*>(blk_ptr);
+                        meta->neighbor_ids[lane] = nb;
+                        meta->f_add[lane] = codec_.f_add(nb);
+                        meta->f_rescale[lane] = codec_.f_rescale(nb);
+                        meta->f_error_base[lane] = codec_.f_error_base(nb);
+                        meta->popcnt_b[lane] = codec_.popcnt_b(nb);
+                        pack_fastscan32_lane_codes(blk_ptr + sizeof(FastScan32Meta),
+                                                   num_groups4, lane, codec_.vec_words(nb));
+                    }
+                    const uint32_t n_blk = fastscan_offsets_[u + 1U] - blk_base;
+                    for (uint32_t b = 0; b < n_blk; ++b) {
+                        const size_t filled = (b + 1U == n_blk) ? (deg - static_cast<size_t>(b) * 32U) : 32U;
+                        uint8_t* blk_ptr = fastscan_blocks_.data() + static_cast<size_t>(blk_base + b) * fastscan_block_stride_;
+                        auto* meta = reinterpret_cast<FastScan32Meta*>(blk_ptr);
+                        for (size_t lane = filled; lane < 32U; ++lane) {
+                            meta->neighbor_ids[lane] = kInvalidId;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     void validate_hub_and_ids() const {
@@ -2969,11 +3426,46 @@ private:
                 }
             }
         }
+        if (has_inline_fastscan()) {
+            const size_t n_blocks = fastscan_blocks_.size() / fastscan_block_stride_;
+            if (fastscan_offsets_[0] != 0U || fastscan_offsets_[num_vectors_] > n_blocks) {
+                throw std::runtime_error("Corrupt fastscan_offsets range");
+            }
+            for (size_t u = 0; u < num_vectors_; ++u) {
+                if (fastscan_offsets_[u] > fastscan_offsets_[u + 1U]) {
+                    throw std::runtime_error("Corrupt non-monotonic fastscan_offsets");
+                }
+            }
+            for (size_t bi = 0; bi < n_blocks; ++bi) {
+                const auto* meta = reinterpret_cast<const FastScan32Meta*>(
+                    fastscan_blocks_.data() + bi * fastscan_block_stride_);
+                for (size_t lane = 0; lane < 32U; ++lane) {
+                    const uint32_t nb = meta->neighbor_ids[lane];
+                    if (nb == kInvalidId) break;
+                    if (static_cast<size_t>(nb) >= num_vectors_) {
+                        throw std::runtime_error("Corrupt fastscan neighbor ID out of bounds");
+                    }
+                }
+            }
+        }
+        if (has_doc_offsets()) {
+            if (doc_offsets_[0] != 0ULL) {
+                throw std::runtime_error("Corrupt doc_offsets[0] != 0");
+            }
+            for (size_t i = 1; i < doc_offsets_.size(); ++i) {
+                if (doc_offsets_[i] < doc_offsets_[i - 1U]) {
+                    throw std::runtime_error("Corrupt non-monotonic doc_offsets");
+                }
+            }
+            if (doc_offsets_[doc_offsets_.size() - 1U] > static_cast<uint64_t>(next_ext_id_)) {
+                throw std::runtime_error("Corrupt doc_offsets exceeds next_ext_id");
+            }
+        }
     }
 
-    void load_index_v500(const std::string& path, uint64_t file_size, bool use_mmap) {
+    void load_index_v500(const std::string& path, uint64_t file_size, bool use_mmap, bool is_v600) {
         if (file_size < sizeof(FileHeaderV500)) {
-            throw std::runtime_error("Truncated BSTRv500 header: " + path);
+            throw std::runtime_error("Truncated BSTRv500/v600 header: " + path);
         }
 
         auto region = std::make_unique<MmapRegion>();
@@ -2991,15 +3483,18 @@ private:
             owned_bytes.resize(total_sz);
             std::ifstream is(path, std::ios::binary);
             if (!is || !is.read(reinterpret_cast<char*>(owned_bytes.data()), static_cast<std::streamsize>(total_sz))) {
-                throw std::runtime_error("Short read loading BSTRv500 index: " + path);
+                throw std::runtime_error("Short read loading BSTRv500/v600 index: " + path);
             }
             base_ptr = owned_bytes.data();
         }
 
         FileHeaderV500 hdr{};
         std::memcpy(&hdr, base_ptr, sizeof(hdr));
-        if (std::memcmp(hdr.magic, kMagicV500, sizeof(kMagicV500)) != 0 || hdr.version != kFormatVersionV500) {
-            throw std::runtime_error("Corrupt BSTRv500 magic or version");
+        const bool magic_ok = is_v600
+            ? (std::memcmp(hdr.magic, kMagicV600, sizeof(kMagicV600)) == 0 && hdr.version == kFormatVersionV600)
+            : (std::memcmp(hdr.magic, kMagicV500, sizeof(kMagicV500)) == 0 && hdr.version == kFormatVersionV500);
+        if (!magic_ok) {
+            throw std::runtime_error("Corrupt BSTRv500/v600 magic or version");
         }
         if (hdr.metric > static_cast<uint32_t>(Metric::IP)) {
             throw std::runtime_error("Corrupt BSTRv500 metric");
@@ -3116,6 +3611,9 @@ private:
         const auto* s_hw = opt_sec(kSecHubWords, sizeof(uint64_t));
         const auto* s_tomb = opt_sec(kSecTombstones, sizeof(uint64_t));
         const auto* s_raw = opt_sec(kSecRawFp32, sizeof(float));
+        const auto* s_fsoff = opt_sec(kSecFastScanOffsets, sizeof(uint32_t));
+        const auto* s_fsblk = opt_sec(kSecFastScanBlocks, sizeof(uint8_t));
+        const auto* s_docoff = opt_sec(kSecDocOffsets, sizeof(uint64_t));
 
         const size_t n = static_cast<size_t>(hdr.num_vectors);
         const size_t d_int = static_cast<size_t>(hdr.internal_dim);
@@ -3145,7 +3643,7 @@ private:
         }
 
         HubGraphIndex tmp;
-        tmp.loaded_format_version_ = kFormatVersionV500;
+        tmp.loaded_format_version_ = is_v600 ? kFormatVersionV600 : kFormatVersionV500;
         tmp.metric_ = static_cast<Metric>(hdr.metric);
         tmp.orig_dim_ = static_cast<size_t>(hdr.orig_dim);
         tmp.dim_ = tmp.orig_dim_;
@@ -3242,6 +3740,24 @@ private:
             if (s_raw != nullptr && s_raw->count == hdr.next_ext_id * tmp.orig_dim_) {
                 tmp.mmapped_raw_fp32_ = reinterpret_cast<const float*>(base_ptr + s_raw->offset);
             }
+            if (is_v600 && s_fsoff != nullptr && s_fsblk != nullptr &&
+                s_fsoff->count == n + 1U && d_pad >= 4U) {
+                const size_t stride = fastscan32_block_bytes(d_pad / 4U);
+                if (stride > 0 && (s_fsblk->bytes % stride) == 0) {
+                    tmp.fastscan_block_stride_ = stride;
+                    tmp.fastscan_offsets_.attach_view(
+                        reinterpret_cast<const uint32_t*>(base_ptr + s_fsoff->offset),
+                        static_cast<size_t>(s_fsoff->count));
+                    tmp.fastscan_blocks_.attach_view(
+                        base_ptr + s_fsblk->offset,
+                        static_cast<size_t>(s_fsblk->count));
+                }
+            }
+            if (is_v600 && s_docoff != nullptr && s_docoff->count >= 2U) {
+                tmp.doc_offsets_.attach_view(
+                    reinterpret_cast<const uint64_t*>(base_ptr + s_docoff->offset),
+                    static_cast<size_t>(s_docoff->count));
+            }
             tmp.mmap_region_ = std::move(region);
         } else {
             // Owned heap copy mode (safe even if file is deleted immediately after load).
@@ -3314,6 +3830,21 @@ private:
                 tmp.deleted_bitset_.allocate(static_cast<size_t>(s_tomb->count));
                 std::memcpy(tmp.deleted_bitset_.data(), base_ptr + s_tomb->offset, s_tomb->bytes);
                 tmp.has_deletes_ = true;
+            }
+            if (is_v600 && s_fsoff != nullptr && s_fsblk != nullptr &&
+                s_fsoff->count == n + 1U && d_pad >= 4U) {
+                const size_t stride = fastscan32_block_bytes(d_pad / 4U);
+                if (stride > 0 && (s_fsblk->bytes % stride) == 0) {
+                    tmp.fastscan_block_stride_ = stride;
+                    tmp.fastscan_offsets_.allocate(static_cast<size_t>(s_fsoff->count));
+                    std::memcpy(tmp.fastscan_offsets_.data(), base_ptr + s_fsoff->offset, s_fsoff->bytes);
+                    tmp.fastscan_blocks_.allocate(static_cast<size_t>(s_fsblk->count));
+                    std::memcpy(tmp.fastscan_blocks_.data(), base_ptr + s_fsblk->offset, s_fsblk->bytes);
+                }
+            }
+            if (is_v600 && s_docoff != nullptr && s_docoff->count >= 2U) {
+                tmp.doc_offsets_.allocate(static_cast<size_t>(s_docoff->count));
+                std::memcpy(tmp.doc_offsets_.data(), base_ptr + s_docoff->offset, s_docoff->bytes);
             }
         }
 
@@ -3950,7 +4481,7 @@ private:
     size_t live_count_ = 0;
     uint64_t next_ext_id_ = 0;
     float mips_max_norm_ = 0.0f;
-    uint32_t loaded_format_version_ = kFormatVersionV500;
+    uint32_t loaded_format_version_ = kFormatVersionV600;
     bool hub_uses_turboslice_ = false;
     bool reordered_ = false;
     bool has_deletes_ = false;
@@ -3971,6 +4502,10 @@ private:
     AlignedBuffer<uint64_t> deleted_bitset_;
     std::vector<DeltaNode> delta_nodes_;
     std::vector<std::vector<uint32_t>> extra_adj_;
+    AlignedBuffer<uint32_t> fastscan_offsets_;
+    AlignedBuffer<uint8_t> fastscan_blocks_;
+    size_t fastscan_block_stride_ = 0;
+    AlignedBuffer<uint64_t> doc_offsets_;
 };
 
 }  // namespace bitstrata
